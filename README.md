@@ -19,4 +19,5 @@ Free Bee Swarm Simulator automation for farming, server hopping, and managing mu
 ## Dashboard and reports
 
 - See linked accounts, farming totals, and loot in one place. Start, stop, hop, update or push a config to accounts from the dashboard.
+- See when an account last made progress. Optional Discord alerts distinguish a stalled account from one that stopped checking in. A main waiting for searcher reports can stay idle without triggering a stall alert.
 - Get hourly Discord reports with cumulative session totals, or send one manually.
