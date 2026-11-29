@@ -5,7 +5,7 @@ Free Bee Swarm Simulator automation for farming, server hopping, and managing mu
 ## Main script
 
 - Choose which targets to farm. Enable Vicious Bee, Windy Bee, Mondo Chick, and sprouts independently. Pick from eight sprout rarities. Sprout loot uses a built-in item priority order and groups nearby drops.
-- Fight King Beetle, Tunnel Bear, and Coconut Crab with optional Baby Love preparation. Collect drops and harvest ready planters before hopping.
+- Fight King Beetle, Tunnel Bear, and Coconut Crab with optional Baby Love preparation. Finish active loot collection before hopping. Main prioritizes fresh Vicious Bee, Windy Bee, and Mondo Chick reports over routine chores, while still giving those chores a turn during a long run.
 - Manage planters by nectar priority and field degradation. Refresh Balloon Blessing automatically if enabled.
 - Walk mode routes across the map on Atlas pathfinding, taking the Red, Blue and Yellow Cannons, portals, Slingshot and glider shortcuts whenever they are faster. It walks around mobs to reach loot.
 - Sprouts are farmed and looted Atlas style. Windy Bee, Coconut Crab and planter harvests follow Atlas methods too.
