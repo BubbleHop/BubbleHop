@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.25"
+getgenv()._bhMainRelease = "2.15.26"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -410,11 +410,11 @@ Logic.LootOrder = {
 	{ "Gingerbread Bear" },
 	{ "Star Jelly", "Star Treat", "Magic Bean" }, -- rare drops: before materials and fruit (were unlisted, so picked last)
 	{ "Red Extract", "Blue Extract", "Oil", "Enzymes", "Glitter", "Glue", "Tropical Drink" },
+	{ "Ticket" }, -- owner, 2026-12-04: rank 7 (was 11, after fruit)
 	{ "Neonberry" },
 	{ "Moon Charm" },
 	{ "Gumdrops" },
 	{ "Blueberry", "Strawberry", "Sunflower Seed", "Pineapple", "Coconut" },
-	{ "Ticket" },
 	{ "Snowflake" },
 	{ "Festive Blessing", "Beesmas Cheer" },
 }
@@ -428,11 +428,11 @@ Logic.LOOT_SWITCH = 1.3 -- a new target must score this much better than the cur
 -- per second over drops within LOOT_CLUSTER, kept as an option. Replay of 25 real sprouts (client-tests/loot_replay.py):
 -- groups -3.4% / -4.9% / -3.0% against plain nearest at 4 / 8 / 12 s, nearest 0% / -1.5% / -0.9%.
 Logic.LOOT_MODE = "nearest"
--- Ranks 1 to 6 are taken first (best rank, then nearest), whatever the score. It was 5, so the materials tier (Glue,
+-- Ranks 1 to 7 are taken first (best rank, then nearest), whatever the score. It was 5, then 6, so the materials tier (Glue,
 -- Glitter, extracts, Oil, Enzymes, Tropical Drink) was picked nearest-first like fruit: fruit beside the player came
 -- before a Glue across the field, and with other players on the sprout the materials were gone first (user report:
--- 21 sprouts, only fruit).
-Logic.LOOT_TOP_RANK = 6
+-- 21 sprouts, only fruit). 7 since 2.15.26, so Ticket (rank 7, owner) is taken right after the materials.
+Logic.LOOT_TOP_RANK = 7
 
 function Logic.lootKey(text)
 	return (text:lower():gsub("[^%w]", ""))
@@ -1468,7 +1468,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.25",
+	Version = "2.15.26",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
