@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.24"
+getgenv()._bhMainRelease = "2.15.25"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1191,10 +1191,15 @@ local Defaults = {
 	seenmins = 30,
 	hidekey = "RightShift",
 	antialag = false,
+	lagpopups = false,
 	hideeffects = false,
 	hidetokens = false,
+	honeytokens = false,
+	hidebees = false,
 	hideactors = false,
 	hidescenery = false,
+	destroytextures = false,
+	destroydecor = false,
 	hideballoons = false,
 	hidegameui = false,
 	hide3d = false,
@@ -1229,15 +1234,20 @@ local Defaults = {
 	dashboard = true,
 }
 local SPROUT_GIVE_UP_SECONDS = 1200
+-- Atlas 1.2's Anti Lag folder, same names and order.
 local PerformanceOptions = {
-	{ "antialag", "Anti Lag (destroys scenery until next server)" },
-	{ "hideeffects", "Hide effects" },
-	{ "hidetokens", "Hide tokens" },
-	{ "hideactors", "Hide players & bees" },
-	{ "hidescenery", "Hide flowers & scenery" },
-	{ "hideballoons", "Hide balloons" },
-	{ "hidegameui", "Hide game UI" },
-	{ "hide3d", "Disable 3D rendering" },
+	{ "hidetokens", "Hide Tokens" },
+	{ "honeytokens", "Only Hide Honey Tokens" },
+	{ "hideeffects", "Hide Particles" },
+	{ "hidebees", "Hide Bees" },
+	{ "hidescenery", "Hide Flowers" },
+	{ "hideballoons", "Destroy Balloons" },
+	{ "destroytextures", "Destroy Textures" },
+	{ "destroydecor", "Destroy Decorations" },
+	{ "hide3d", "Disable 3D Rendering" },
+	{ "hideactors", "Hide Other Players" },
+	{ "hidegameui", "Hide BSS UI" },
+	{ "antialag", "Anti Lag" },
 }
 
 local Ranges = {
@@ -1316,6 +1326,13 @@ function Logic.migrateConfig(config, input)
 	end
 	if input.antialag == nil and (type(input.lowres) == "boolean" or type(input.nolighting) == "boolean") then
 		config.antialag = input.lowres == true or input.nolighting == true
+	end
+	-- 2.15.24 and older: "Hide players & bees" covered both, "Hide flowers & scenery" also destroyed decorations.
+	if input.hidebees == nil and type(input.hideactors) == "boolean" then
+		config.hidebees = input.hideactors
+	end
+	if input.destroydecor == nil and type(input.hidescenery) == "boolean" then
+		config.destroydecor = input.hidescenery
 	end
 	for old, current in pairs({ noeffects = "hideeffects", hideplayers = "hideactors", hidedecor = "hidescenery" }) do
 		if input[current] == nil and type(input[old]) == "boolean" then
@@ -1451,7 +1468,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.24",
+	Version = "2.15.25",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4450,8 +4467,12 @@ function App:SetOption(key, value, deferSave)
 			"antialag",
 			"hideeffects",
 			"hidetokens",
+			"honeytokens",
+			"hidebees",
 			"hideactors",
 			"hidescenery",
+			"destroytextures",
+			"destroydecor",
 			"hideballoons",
 			"hidegameui",
 			"hide3d",
@@ -4608,7 +4629,8 @@ end
 Logic.PresetKeeps = {
 	hook = true, uid = true, room = true, relay = true, dashboardurl = true, hidekey = true,
 	fieldsoff = true, popups = true, dashboard = true, nobackend = true, sproutpriority = true, mode = true,
-	antialag = true, hideeffects = true, hidetokens = true, hideactors = true, hidescenery = true,
+	antialag = true, lagpopups = true, hideeffects = true, hidetokens = true, honeytokens = true, hidebees = true,
+	hideactors = true, hidescenery = true, destroytextures = true, destroydecor = true,
 	hideballoons = true, hidegameui = true, hide3d = true, walkspeedon = true, walkspeed = true,
 	walkdynamic = true, walkmult = true, clickrate = true, oiltasks = true,
 }
@@ -10920,15 +10942,14 @@ function App:WatchPerformance(object, property)
 	return guard
 end
 
--- Visual settings, in two kinds.
--- * Put back when turned off: quality level, lighting, water, the game's own UI, 3D rendering. A few objects only,
---   recorded by App:ChangeProperty and guarded by App:WatchPerformance.
--- * One way, as Atlas does it: Anti Lag destroys scenery and flattens the map once per server; the Hide options destroy
---   or hide what they cover, including what appears later, through a handful of folder connections. Nothing is
---   recorded, so turning one off takes effect in the next server (the script reloads on every hop).
--- The old version recorded and watched every object in the map and every new one (bee buff sparkles, token sparkles,
--- player flames: dozens a second, checked live), which wore the game down over a long session (user report: 3 FPS
--- after a day with Anti Lag on).
+-- The Performance settings are Atlas 1.2's Anti Lag folder, one setting each, doing what Atlas does.
+-- * Put back when turned off: Anti Lag (quality level, lighting, water, post effects, pollen pop-ups), Hide BSS UI and
+--   Disable 3D Rendering. A few objects only, recorded by App:ChangeProperty and guarded by App:WatchPerformance.
+-- * One way until the next server, as in Atlas: Hide Flowers, Destroy Balloons, Destroy Textures and Destroy
+--   Decorations destroy what they cover; Hide Tokens, Hide Particles, Hide Bees and Hide Other Players hide or destroy
+--   what they cover, including what appears later, through a few folder connections (stopped at once when turned off).
+-- Nothing else in the map is recorded or watched. Recording every object (2.15.23 and older) wore the game down over
+-- a long session (user report: 3 FPS after a day).
 
 function App:ChangeProperty(object, property, value)
 	local ok, original = pcall(function()
@@ -11188,8 +11209,66 @@ local function hidePart(object)
 	end
 end
 
--- Hide options. Each sets up its folder connections once per server; App:ApplyPerformance drops them all when the
--- settings change and sets up the ones still on, so a hide option turned off stops affecting new objects at once.
+local HONEY_TOKEN = "1472135114"
+
+-- Destroys a folder's children now and as they arrive (Atlas Hide Bees).
+function App:ClearFolder(folder)
+	if not folder then
+		return
+	end
+	folder:ClearAllChildren()
+	self:WatchVisual(folder.ChildAdded, function(child)
+		Services.RunService.Heartbeat:Wait()
+		child:Destroy()
+	end)
+end
+
+-- Hide Tokens hides every token, or with Only Hide Honey Tokens just honey tokens. The token parts stay, since the
+-- script finds tokens through them.
+function App:HideTokens(each)
+	for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+		local folder = workspace:FindFirstChild(name)
+		if folder and self.Config.honeytokens then
+			local function check(token)
+				task.wait() -- the icon decal arrives with or just after the part
+				if token.Parent and self:TokenIcon(token) == HONEY_TOKEN then
+					hidePart(token)
+					for _, object in ipairs(token:GetDescendants()) do
+						pcall(hidePart, object)
+					end
+				end
+			end
+			for _, token in ipairs(folder:GetChildren()) do
+				task.spawn(pcall, check, token)
+			end
+			self:WatchVisual(folder.ChildAdded, check)
+		elseif folder then
+			each(folder, hidePart)
+		end
+	end
+end
+
+-- Hide Other Players destroys their characters, as Atlas does.
+function App:HidePlayers()
+	local function dropCharacter(character)
+		Services.RunService.Heartbeat:Wait()
+		character:Destroy()
+	end
+	for _, player in ipairs(Services.Players:GetPlayers()) do
+		if player ~= Player then
+			if player.Character then
+				pcall(dropCharacter, player.Character)
+			end
+			self:WatchVisual(player.CharacterAdded, dropCharacter)
+		end
+	end
+	self:WatchVisual(Services.Players.PlayerAdded, function(player)
+		self:WatchVisual(player.CharacterAdded, dropCharacter)
+	end)
+end
+
+-- The hide settings. App:ApplyPerformance drops every connection when the settings change and sets up the ones
+-- still on, so a hide setting turned off stops affecting new objects at once.
 function App:StartVisualWatchers()
 	self:StopVisualWatchers()
 	local config = self.Config
@@ -11202,57 +11281,27 @@ function App:StartVisualWatchers()
 		end
 		self:WatchVisual(folder.DescendantAdded, handler)
 	end
+	if config.hidebees then
+		self:ClearFolder(workspace:FindFirstChild("Bees"))
+	end
 	if config.hideactors then
-		local bees = workspace:FindFirstChild("Bees")
-		if bees then
-			bees:ClearAllChildren()
-			self:WatchVisual(bees.ChildAdded, function(child)
-				Services.RunService.Heartbeat:Wait()
-				child:Destroy()
-			end)
-		end
-		local function dropCharacter(character)
-			Services.RunService.Heartbeat:Wait()
-			character:Destroy()
-		end
-		for _, player in ipairs(Services.Players:GetPlayers()) do
-			if player ~= Player then
-				if player.Character then
-					pcall(dropCharacter, player.Character)
-				end
-				self:WatchVisual(player.CharacterAdded, dropCharacter)
-			end
-		end
-		self:WatchVisual(Services.Players.PlayerAdded, function(player)
-			self:WatchVisual(player.CharacterAdded, dropCharacter)
-		end)
+		self:HidePlayers()
 	end
 	if config.hidetokens then
-		for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
-			each(workspace:FindFirstChild(name), hidePart)
-		end
+		self:HideTokens(each)
 	end
 	if config.hideeffects then
 		each(workspace:FindFirstChild("Particles"), hidePart)
-		local flames = workspace:FindFirstChild("PlayerFlames")
-		if flames then
-			flames:ClearAllChildren()
-			self:WatchVisual(flames.ChildAdded, function(child)
-				Services.RunService.Heartbeat:Wait()
-				child:Destroy()
-			end)
-		end
-		if not config.hideactors then
+		self:ClearFolder(workspace:FindFirstChild("PlayerFlames"))
+		if not config.hidebees then
 			each(workspace:FindFirstChild("Bees"), function(object)
 				if EFFECTS[object.ClassName] then
 					object:Destroy()
 				end
 			end)
 		end
-		if not config.hidetokens then
-			for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
-				each(workspace:FindFirstChild(name), quiet)
-			end
+		for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+			each(workspace:FindFirstChild(name), quiet)
 		end
 	end
 	if config.hideballoons then
@@ -11304,14 +11353,47 @@ function App:PruneObjectMaps()
 	end
 end
 
+-- Atlas's Anti Lag also turns the game's pollen pop-ups off. That is the player's own game setting, saved on the
+-- account, so `lagpopups` remembers that we turned it off and it is turned back on with Anti Lag, even after a hop.
+function App:SetPollenPopUps(off)
+	local gameSettings = self:Cache().Settings
+	if off and not self.Config.lagpopups and type(gameSettings) == "table" and gameSettings.PollenPopUps ~= false then
+		gameSettings.PollenPopUps = false
+		self.Config.lagpopups = true
+		self:Remote("PlayerSettingsEvent", "PollenPopUps", false)
+		self:QueueSave()
+	elseif not off and self.Config.lagpopups then
+		if type(gameSettings) == "table" then
+			gameSettings.PollenPopUps = true
+		end
+		self.Config.lagpopups = false
+		self:Remote("PlayerSettingsEvent", "PollenPopUps", true)
+		self:QueueSave()
+	end
+end
+
+-- Destroy settings run once per server; turning one off takes effect in the next server.
+function App:DestroyOnce()
+	local config = self.Config
+	if config.destroytextures and not self.TexturesDestroyed then
+		self.TexturesDestroyed = true
+		self:FlattenMap()
+	end
+	if config.destroydecor and not self.DecorationsDestroyed then
+		self:Log("Destroy Decorations: removed " .. self:DestroyDecorations() .. " objects for this server")
+	end
+	if config.hidescenery and not self.FlowersDestroyed then
+		self.FlowersDestroyed = true
+		destroy(workspace, "Flowers")
+	end
+end
+
 function App:ApplyPerformance()
 	if not self.Config then
 		return
 	end
-	self.PerformanceSweep = (self.PerformanceSweep or 0) + 1
 	local config = self.Config
 	local lag = config.antialag == true
-	-- The game's own settings table (Settings.PollenPopUps) is left alone: that is the game's data.
 	pcall(function()
 		self:SetVisual(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01, lag)
 	end)
@@ -11319,33 +11401,18 @@ function App:ApplyPerformance()
 		self:SetVisual(Services.Lighting, property, value, lag)
 	end
 	local terrain = workspace:FindFirstChildOfClass("Terrain")
-	for property, value in pairs({ WaterWaveSize = 0, WaterWaveSpeed = 0, WaterReflectance = 0, WaterTransparency = 1 }) do
+	for property, value in pairs({ WaterWaveSize = 0, WaterWaveSpeed = 0, WaterReflectance = 0, WaterTransparency = 0 }) do
 		self:SetVisual(terrain, property, value, lag)
 	end
 	for _, effect in ipairs(Services.Lighting:GetChildren()) do
 		if effect:IsA("PostEffect") then
-			self:SetVisual(effect, "Enabled", false, lag or config.hideeffects == true)
+			self:SetVisual(effect, "Enabled", false, lag)
 		end
 	end
+	pcall(self.SetPollenPopUps, self, lag)
 	local gui = Player:FindFirstChild("PlayerGui")
 	self:SetVisual(gui and gui:FindFirstChild("ScreenGui"), "Enabled", false, config.hidegameui == true)
-	-- One way, once per server.
-	if lag and not self.MapFlattened then
-		self.MapFlattened = true
-		local destroyed = self:DestroyDecorations()
-		self:FlattenMap()
-		self:Log("Anti Lag: destroyed " .. destroyed .. " scenery objects for this server")
-	end
-	if config.hidescenery and not self.FlowersDestroyed then
-		self.FlowersDestroyed = true
-		local flowers = workspace:FindFirstChild("Flowers")
-		if flowers then
-			pcall(flowers.Destroy, flowers)
-		end
-		if not self.DecorationsDestroyed then
-			self:DestroyDecorations()
-		end
-	end
+	self:DestroyOnce()
 	self:StartVisualWatchers()
 	pcall(function()
 		Services.RunService:Set3dRenderingEnabled(not config.hide3d)
