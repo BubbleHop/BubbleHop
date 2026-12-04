@@ -1,4 +1,4 @@
-getgenv()._bhSearcherRelease = "1.25"
+getgenv()._bhSearcherRelease = "1.27"
 if game.PlaceId ~= 1537690962 then
 	return
 end
@@ -18,12 +18,45 @@ while not Player do
 	task.wait()
 	Player = Players.LocalPlayer
 end
+-- Accounts the owner banned (rule violations in the BubbleHop server): the script kicks them and stops.
+local BANNED_USERS = {
+	[1286119322] = true,
+	[9071846031] = true,
+	[994324675] = true,
+	[674518263] = true,
+	[8509392094] = true,
+	[10492045434] = true,
+	[1980878381] = true,
+	[9235524827] = true,
+	[10186801292] = true,
+	[8264524040] = true,
+	[2001801246] = true,
+	[3482767494] = true,
+	[3329421453] = true,
+	[697014211] = true,
+	[5178338042] = true,
+	[1553660877] = true,
+	[2429240845] = true,
+	[2560057194] = true,
+	[844665753] = true,
+	[1115351441] = true,
+}
+local function kickIfBanned(player)
+	if not BANNED_USERS[player.UserId] then
+		return false
+	end
+	pcall(player.Kick, player, "You are banned from using BubbleHop.")
+	return true
+end
+if kickIfBanned(Player) then
+	return
+end
 local Request = request or http_request or (syn and syn.request)
 local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
 local URL = "https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/Searcher.lua"
-local VERSION = "1.25"
+local VERSION = "1.27"
 local SOURCE = "BubbleHop/searcher_source.lua"
 local PREFIX = "BubbleHop/searcher-" .. Player.UserId
 local FINDING_TTL = 240

@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.21"
+getgenv()._bhMainRelease = "2.15.22"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -40,6 +40,39 @@ local Player = Services.Players.LocalPlayer
 while not Player do
 	task.wait()
 	Player = Services.Players.LocalPlayer
+end
+-- Accounts the owner banned (rule violations in the BubbleHop server): the script kicks them and stops.
+local BANNED_USERS = {
+	[1286119322] = true,
+	[9071846031] = true,
+	[994324675] = true,
+	[674518263] = true,
+	[8509392094] = true,
+	[10492045434] = true,
+	[1980878381] = true,
+	[9235524827] = true,
+	[10186801292] = true,
+	[8264524040] = true,
+	[2001801246] = true,
+	[3482767494] = true,
+	[3329421453] = true,
+	[697014211] = true,
+	[5178338042] = true,
+	[1553660877] = true,
+	[2429240845] = true,
+	[2560057194] = true,
+	[844665753] = true,
+	[1115351441] = true,
+}
+local function kickIfBanned(player)
+	if not BANNED_USERS[player.UserId] then
+		return false
+	end
+	pcall(player.Kick, player, "You are banned from using BubbleHop.")
+	return true
+end
+if kickIfBanned(Player) then
+	return
 end
 local Storage = Services.ReplicatedStorage
 local Http = Services.HttpService
@@ -1349,7 +1382,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.21",
+	Version = "2.15.22",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
