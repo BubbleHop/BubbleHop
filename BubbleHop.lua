@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.23"
+getgenv()._bhMainRelease = "2.15.24"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -677,15 +677,55 @@ Logic.ReportKindPriority = {
 	wnd = 1,
 }
 
-function Logic.eventBefore(a, b)
+-- R6: Vicious kill chances by level band and gifted state, from this account's own taken reports. A band counts
+-- only after VIC_ODDS_MIN takes; until then reports are ordered by level alone.
+Logic.VIC_ODDS_MIN = 5
+function Logic.vicBand(level, gifted)
+	level = tonumber(level) or 0
+	local band = level >= 13 and "13+" or level >= 9 and "9-12" or level >= 5 and "5-8" or "1-4"
+	return (gifted and "g" or "") .. band
+end
+function Logic.vicKillChance(odds, level, gifted)
+	local entry = type(odds) == "table" and odds[Logic.vicBand(level, gifted)]
+	local takes = type(entry) == "table" and tonumber(entry.n) or 0
+	if takes < Logic.VIC_ODDS_MIN then
+		return nil
+	end
+	return ((tonumber(entry.k) or 0) + 1) / (takes + 2)
+end
+-- Counts one taken Vicious report; halves the band past 200 takes so old results fade.
+function Logic.noteVicOdds(odds, level, gifted, killed)
+	local key = Logic.vicBand(level, gifted)
+	local entry = type(odds[key]) == "table" and odds[key] or { n = 0, k = 0 }
+	entry.n, entry.k = (tonumber(entry.n) or 0) + 1, (tonumber(entry.k) or 0) + (killed and 1 or 0)
+	if entry.n > 200 then
+		entry.n, entry.k = math.floor(entry.n / 2), math.floor(entry.k / 2)
+	end
+	odds[key] = entry
+	return odds
+end
+
+-- Which of two reports of the same kind priority to take. Sprouts: rarity, then the emptier server (R12: other
+-- players collect the same drops). Vicious: level, or with enough of this account's own outcomes (odds), expected
+-- Stingers = level x kill chance (R6). Then the fresher report.
+function Logic.eventBefore(a, b, odds)
 	if not b then
 		return true
 	end
 	local left, right
 	if a.kind == "spr" then
 		left, right = Logic.SproutRank[a.rarity] or 0, Logic.SproutRank[b.rarity] or 0
+		if left == right and a.players and b.players and a.players ~= b.players then
+			return a.players < b.players
+		end
 	else
 		left, right = a.lvl or 0, b.lvl or 0
+		if a.kind == "vic" and b.kind == "vic" then
+			local ca, cb = Logic.vicKillChance(odds, a.lvl, a.gifted), Logic.vicKillChance(odds, b.lvl, b.gifted)
+			if ca and cb then
+				left, right = left * ca, right * cb
+			end
+		end
 	end
 	if left ~= right then
 		return left > right
@@ -848,6 +888,35 @@ function Logic.gridPath(fromX, fromZ, toX, toZ, halfX, halfZ, blocked, step)
 end
 
 -- Walk-mode routing over the Atlas 1.2 walking graph.
+-- Removes route points (and every link to them), for points standing on scenery that Anti Lag destroyed.
+function Logic.atlasRemoveNodes(graph, ids)
+	for _, id in ipairs(ids) do
+		local node = graph.nodes[id]
+		if node then
+			for peer in pairs(node.edges) do
+				local other = graph.nodes[peer]
+				if other then
+					other.edges[id] = nil
+				end
+			end
+			graph.nodes[id] = nil
+		end
+	end
+	for _, node in pairs(graph.nodes) do
+		for _, id in ipairs(ids) do
+			node.edges[id] = nil
+		end
+	end
+	for _, bucket in pairs(graph.grid or {}) do
+		for index = #bucket, 1, -1 do
+			if table.find(ids, bucket[index]) then
+				table.remove(bucket, index)
+			end
+		end
+	end
+	return graph
+end
+
 function Logic.atlasGraph(text)
 	local nodes, grid = {}, {}
 	local id, x, y, z, previous = 0, 0, 0, 0, nil
@@ -1161,7 +1230,7 @@ local Defaults = {
 }
 local SPROUT_GIVE_UP_SECONDS = 1200
 local PerformanceOptions = {
-	{ "antialag", "Anti Lag" },
+	{ "antialag", "Anti Lag (destroys scenery until next server)" },
 	{ "hideeffects", "Hide effects" },
 	{ "hidetokens", "Hide tokens" },
 	{ "hideactors", "Hide players & bees" },
@@ -1382,7 +1451,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.23",
+	Version = "2.15.24",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5068,7 +5137,12 @@ function App:CancelMovement()
 end
 
 function App:AtlasRoute(from, target, rejected)
-	self.AtlasGraph = self.AtlasGraph or Logic.atlasShortcuts(Logic.atlasGraph(ATLAS_MAP), ATLAS_SHORTCUTS)
+	if not self.AtlasGraph then
+		self.AtlasGraph = Logic.atlasShortcuts(Logic.atlasGraph(ATLAS_MAP), ATLAS_SHORTCUTS)
+		if self.DecorationsDestroyed then
+			Logic.atlasRemoveNodes(self.AtlasGraph, Logic.ATLAS_DECORATION_NODES)
+		end
+	end
 	local graph = self.AtlasGraph
 	if not self.AtlasRay then
 		local include = {}
@@ -5189,6 +5263,105 @@ function App:UseToy(name, alive, frame)
 end
 
 -- Follows one planned route. Returns true on arrival, false when cancelled, or nil and the blocked link.
+local function moveContext(move)
+	return move.humanoid, move.root, move.frame, move.alive, move.flat
+end
+
+-- Route step "S": fire the toy, then fly (pause, open the glider, glide) or wait for the Mountain Top landing.
+-- Returns true to go on, false when the walk ended, nil when the toy failed (the caller rejects the link).
+function App:AtlasToyStep(move, step, point)
+	local humanoid, _, frame, alive, flat = moveContext(move)
+	local pause, land, glide = move.pause, move.land, move.glide
+	local name = step.name
+	local toy = Logic.AtlasToys[name] or "Red Cannon"
+	if not self:UseToy(toy, alive, frame) then
+		if not alive() then
+			return false
+		end
+		self.ToyBlocked = self.ToyBlocked or {}
+		self.ToyBlocked[toy] = os.clock() + 60
+		self.Stats.s.toyFails = (tonumber(self.Stats.s.toyFails) or 0) + 1
+		humanoid:Move(Vector3.zero, false)
+		return nil
+	end
+	local flight = Logic.AtlasFlights[name]
+	if flight then
+		if not pause(flight[1]) then
+			return false
+		end
+		-- Two jumps in the air open the glider, as in Atlas.
+		humanoid.Jump = true
+		humanoid.Jump = false
+		humanoid.Jump = true
+		humanoid.Jump = false
+		if not glide(point, flight[2]) then
+			return false
+		end
+	elseif name == "Mountain Top Field" then
+		local limit = os.clock() + 2.25
+		while alive() and os.clock() < limit and flat(point).Magnitude >= 4 do
+			frame:Wait()
+		end
+		if not land() then
+			return false
+		end
+	end
+	return true
+end
+
+-- Plain route step (and jumps "J"/"K"): walk to the point, skipping ahead after a drop. Same returns as AtlasToyStep;
+-- nil when the step ran out of time or the character stalled.
+function App:AtlasWalkStep(move, route, index, point, mark)
+	local humanoid, root, frame, alive, flat = moveContext(move)
+	local land, pause = move.land, move.pause
+	if mark == "J" or mark == "K" then
+		if mark == "K" and humanoid.WalkSpeed > 55 and not pause(0.1) then
+			return false
+		end
+		if not land() then
+			return false
+		end
+		if flat(point).Magnitude > 4 or math.abs(root.Position.Y - point.Y) > 2 then
+			humanoid.Jump = true
+		end
+	end
+	local startY, previous, stalled = root.Position.Y, root.Position, 0
+	local started = os.clock()
+	local limit = started + flat(point).Magnitude / math.max(16, humanoid.WalkSpeed) + 3
+	local final = index == #route
+	while true do
+		if not alive() then
+			humanoid:Move(Vector3.zero, false)
+			return false
+		end
+		local offset = flat(point)
+		if offset.Magnitude < (final and 3 or 4) then
+			break
+		end
+		-- After dropping off a ledge, skip ahead when the next waypoint is already closer.
+		local nextStep = route[index + 1]
+		if root.Position.Y + 2 < startY and nextStep and flat(nextStep.point).Magnitude < offset.Magnitude then
+			break
+		end
+		if os.clock() > limit then
+			humanoid:Move(Vector3.zero, false)
+			return nil
+		end
+		humanoid:Move(offset.Unit, false)
+		local elapsed = frame:Wait()
+		if os.clock() - started > 0.25 and (root.Position - previous).Magnitude < 0.1 then
+			stalled += tonumber(elapsed) or 1 / 60
+			if stalled > 0.35 then
+				humanoid:Move(Vector3.zero, false)
+				return nil
+			end
+		else
+			previous, stalled = root.Position, 0
+		end
+	end
+	return true
+end
+
 function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 	local _, humanoid, root = self:Character()
 	if not root then
@@ -5240,6 +5413,30 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 		end
 		return alive()
 	end
+	local function glider()
+		local limit = os.clock() + 1
+		while alive() and os.clock() < limit do
+			if humanoid.Parent and humanoid.Parent:FindFirstChild("Glider") then
+				return true
+			end
+			humanoid.Jump = true
+			frame:Wait()
+			humanoid.Jump = false
+			frame:Wait()
+		end
+		return nil
+	end
+	-- Glide toward a point, then close the glider and land.
+	local function glide(target, seconds)
+		steer(target, seconds)
+		if not alive() then
+			return false
+		end
+		humanoid.Jump = true
+		return land()
+	end
+	local move = { humanoid = humanoid, root = root, frame = frame, alive = alive, flat = flat, land = land, pause = pause,
+		steer = steer, glide = glide }
 	for index, step in ipairs(route) do
 		if not alive() then
 			humanoid:Move(Vector3.zero, false)
@@ -5247,62 +5444,12 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 		end
 		local mark, point = step.mark, step.point
 		local key = step.from and (step.from .. ":" .. step.id) or step.id
-		local function glider()
-			local limit = os.clock() + 1
-			while alive() and os.clock() < limit do
-				if humanoid.Parent and humanoid.Parent:FindFirstChild("Glider") then
-					return true
-				end
-				humanoid.Jump = true
-				frame:Wait()
-				humanoid.Jump = false
-				frame:Wait()
-			end
-			return nil
-		end
-		-- Glide toward a point, then close the glider and land.
-		local function glide(target, seconds)
-			steer(target, seconds)
-			if not alive() then
-				return false
-			end
-			humanoid.Jump = true
-			return land()
-		end
 		if mark == "S" then
-			local name = step.name
-			local toy = Logic.AtlasToys[name] or "Red Cannon"
-			if not self:UseToy(toy, alive, frame) then
-				if not alive() then
-					return false
-				end
-				self.ToyBlocked = self.ToyBlocked or {}
-				self.ToyBlocked[toy] = os.clock() + 60
-				self.Stats.s.toyFails = (tonumber(self.Stats.s.toyFails) or 0) + 1
-				humanoid:Move(Vector3.zero, false)
+			local ok = self:AtlasToyStep(move, step, point)
+			if ok == false then
+				return false
+			elseif ok == nil then
 				return nil, key
-			end
-			local flight = Logic.AtlasFlights[name]
-			if flight then
-				if not pause(flight[1]) then
-					return false
-				end
-				-- Two jumps in the air open the glider, as in Atlas.
-				humanoid.Jump = true
-				humanoid.Jump = false
-				humanoid.Jump = true
-				humanoid.Jump = false
-				if not glide(point, flight[2]) then
-					return false
-				end
-			elseif name == "Mountain Top Field" then
-				local limit = os.clock() + 2.25
-				while alive() and os.clock() < limit and flat(point).Magnitude >= 4 do
-					frame:Wait()
-				end
-				if not land() then
-					return false
-				end
 			end
 		elseif mark == "X" or mark == "E" or mark == "F" or mark == "H" then
 			if mark == "F" and not steer(Vector3.new(-340, 132, -378), 5) then
@@ -5374,50 +5521,11 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 				end
 			end
 		else
-			if mark == "J" or mark == "K" then
-				if mark == "K" and humanoid.WalkSpeed > 55 and not pause(0.1) then
-					return false
-				end
-				if not land() then
-					return false
-				end
-				if flat(point).Magnitude > 4 or math.abs(root.Position.Y - point.Y) > 2 then
-					humanoid.Jump = true
-				end
-			end
-			local startY, previous, stalled = root.Position.Y, root.Position, 0
-			local started = os.clock()
-			local limit = started + flat(point).Magnitude / math.max(16, humanoid.WalkSpeed) + 3
-			local final = index == #route
-			while true do
-				if not alive() then
-					humanoid:Move(Vector3.zero, false)
-					return false
-				end
-				local offset = flat(point)
-				if offset.Magnitude < (final and 3 or 4) then
-					break
-				end
-				-- After dropping off a ledge, skip ahead when the next waypoint is already closer.
-				local nextStep = route[index + 1]
-				if root.Position.Y + 2 < startY and nextStep and flat(nextStep.point).Magnitude < offset.Magnitude then
-					break
-				end
-				if os.clock() > limit then
-					humanoid:Move(Vector3.zero, false)
-					return nil, key
-				end
-				humanoid:Move(offset.Unit, false)
-				local elapsed = frame:Wait()
-				if os.clock() - started > 0.25 and (root.Position - previous).Magnitude < 0.1 then
-					stalled += tonumber(elapsed) or 1 / 60
-					if stalled > 0.35 then
-						humanoid:Move(Vector3.zero, false)
-						return nil, key
-					end
-				else
-					previous, stalled = root.Position, 0
-				end
+			local ok = self:AtlasWalkStep(move, route, index, point, mark)
+			if ok == false then
+				return false
+			elseif ok == nil then
+				return nil, key
 			end
 		end
 	end
@@ -6885,8 +6993,11 @@ function App:ObserveTokenPickup(token, generation)
 		return false
 	end
 	self.CountedTokens[token] = true
+	local height = token.Parent and token.Position.Y
 	local function confirm()
-		if not token.Parent and self:IsRunning(generation) then
+		-- Taken tokens rise before they are removed (App:TokenTaken), so a rise counts as picked up too.
+		local taken = not token.Parent or (height and token.Position.Y - height > 1)
+		if taken and self:IsRunning(generation) then
 			self.Stats.s.tokens += 1
 		else
 			self.CountedTokens[token] = nil
@@ -7297,6 +7408,7 @@ function App:WindyPlatformTarget(center, standY)
 			if
 				token.Parent
 				and token.Transparency < 0.1
+				and not self:TokenTaken(token)
 				and now - (self.SeenTokens[token] or -10) >= 0.8
 				and usable(token.Position, 8)
 				and not Logic.lootSkipped(self:TokenIcon(token))
@@ -7822,6 +7934,7 @@ function App:BossFieldStep(field, generation, options)
 		if
 			token:IsA("BasePart")
 			and token.Transparency < 0.1
+			and not self:TokenTaken(token)
 			and os.clock() - (self.SeenTokens[token] or -10) >= 0.8
 			and inField(token.Position)
 			and (not engage or not center or flatDistance(token.Position, center) <= engage)
@@ -8093,6 +8206,7 @@ function Backend:HandleEnvelope(envelope)
 						hold = message.hold == true,
 						field = type(message.field) == "string" and message.field:sub(1, 80) or "?",
 						rarity = type(message.rarity) == "string" and message.rarity:sub(1, 16) or nil,
+						players = tonumber(message.players) and Logic.number(message.players, 0, 0, 50) or nil,
 						last = now - age,
 						by = message.by,
 					}
@@ -8310,7 +8424,7 @@ function Backend:NextEvent()
 	-- let an older report win or lose depending on the iteration order.
 	local best
 	for _, event in ipairs(candidates) do
-		if newest - event.last <= Logic.REPORT_FRESH_GAP and Logic.eventBefore(event, best) then
+		if newest - event.last <= Logic.REPORT_FRESH_GAP and Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds) then
 			best = event
 		end
 	end
@@ -10025,10 +10139,20 @@ end
 local TOKEN_LINK_ICON = "1629547638"
 
 -- Keeps the set of token parts in both collectible folders up to date from their child events.
+-- A token someone picked up rises about 3.5 studs and stays fully visible for about a second before it is removed
+-- (checked live 2026-12-04; a token that times out fades instead). Without this the collector walked back to a token
+-- it had just taken and circled until it vanished (user report). Heights are taken TOKEN_SETTLE_SECONDS after the
+-- token appears, so a sprout drop still flying out is not mistaken for a taken one.
+local TOKEN_SETTLE_SECONDS, TOKEN_RISE = 1.5, 1
+function App:TokenTaken(token)
+	local rest = self.TokenTracker and self.TokenTracker.rest and self.TokenTracker.rest[token]
+	return rest ~= nil and token.Position.Y - rest > TOKEN_RISE
+end
+
 function App:TrackedTokens()
 	local tracker = self.TokenTracker
 	if not tracker then
-		tracker = { tokens = {}, folders = {} }
+		tracker = { tokens = {}, folders = {}, rest = {} }
 		self.TokenTracker = tracker
 	end
 	local live = false
@@ -10054,10 +10178,16 @@ function App:TrackedTokens()
 			self:Connect(folder.ChildAdded, function(child)
 				if child:IsA("BasePart") then
 					tracker.tokens[child] = true
+					-- Resting height, once a thrown drop has landed (see App:TokenTaken).
+					task.delay(TOKEN_SETTLE_SECONDS, function()
+						if child.Parent and tracker.tokens[child] then
+							tracker.rest[child] = child.Position.Y
+						end
+					end)
 				end
 			end)
 			self:Connect(folder.ChildRemoved, function(child)
-				tracker.tokens[child] = nil
+				tracker.tokens[child], tracker.rest[child] = nil, nil
 				-- The icon cache and pickup marks are strong-keyed: forget a token as it leaves, in case the game reuses it.
 				if self.TokenIconCache then self.TokenIconCache[child] = nil end
 				if self.CountedTokens then self.CountedTokens[child] = nil end
@@ -10085,71 +10215,18 @@ end
 -- edge, radius, dig, noroam, noLink, interrupt, character, combatIcons, recovering.
 -- In loot mode only real drops count: inventory rewards, selected items, and Token Link when other drops
 -- are nearby. Returns whether it went for a drop, and whether reward drops are still waiting.
-function App:AtlasFarmStep(field, generation, options)
-	local character = options.character or select(1, self:Character())
-	if not self:BossAlive(character, generation) or (options.interrupt and options.interrupt()) then
-		return false, false
-	end
-	local inField = field and not options.ignorefield
-	if inField and not options.skipFieldApproach then
-		-- Atlas returns to the field before every step.
-		local _, _, current = self:Character()
-		local zone = self:Field(current.Position)
-		if (zone ~= field or math.abs(current.Position.Y - field.Position.Y) >= 12) and not self:GoToField(field, generation) then
-			return false, false
-		end
-	end
-	local _, _, root = self:Character()
-	if not root then
-		return false, false
-	end
-	if options.dig then
-		self:Dig()
-	end
-	local function refreshHazards()
-		local hazards = self:Hazards()
-		local extra = options.avoid
-		if type(extra) == "function" then
-			extra = extra(self)
-		end
-		for _, hazard in ipairs(extra or {}) do
-			hazards[#hazards + 1] = hazard
-		end
-		return hazards
-	end
-	local hazards = refreshHazards()
-	local hazardInterval = options.combatIcons and 0.05 or nil
-	if inField
-		and (options.combatIcons or not options.skipFieldApproach or self:Field(root.Position) == field)
-		and self:EscapeFieldMobs(field, generation, character, hazards, refreshHazards, options.interrupt)
-	then
-		return false, true
-	end
-	local rewards = self:RewardIcons()
-	self.TokenIconCache = self.TokenIconCache or {}
-	local iconCache = self.TokenIconCache
-	local frame, halfX, halfZ
-	if inField then
-		frame = field.CFrame
-		halfX, halfZ = field.Size.X / 2 + (options.edge or 1), field.Size.Z / 2 + (options.edge or 1)
-	end
-	local rootPosition, now = root.Position, os.clock()
-	local origin, range = options.origin, options.range
+-- One pass over the drops in reach (AtlasFarmStep): the best token by distance and priority, Token Link, how many
+-- wanted drops are left, and for sprouts the ranked candidates for Logic.pickLoot.
+function App:FieldTokenScan(scan)
+	local options, frame, halfX, halfZ = scan.options, scan.frame, scan.halfX, scan.halfZ
+	local origin, range, rootPosition, now, hazards = scan.origin, scan.range, scan.rootPosition, scan.now, scan.hazards
+	local sprout, lootValues, rewards, iconCache = scan.sprout, scan.lootValues, scan.rewards, scan.iconCache
 	local best, bestScore, link, linkScore, others, pending = nil, math.huge, nil, math.huge, 0, false
-	-- Sprout loot uses the fixed loot order and group scoring (Logic.pickLoot) instead of nearest-first.
-	local sprout = options.loot and options.sprout
-	local lootValues = self:LootValues()
 	local candidates = {}
-	-- A move that fails instantly must still yield, or a farming loop would never let a frame pass.
-	local function settle()
-		if os.clock() == now then
-			Services.RunService.Heartbeat:Wait()
-		end
-	end
 	for _, tokens in ipairs({ self:TrackedTokens() }) do
 		-- A live list kept by ChildAdded/ChildRemoved, instead of rescanning both folders every step.
 		for token in pairs(tokens) do
-			if token.Parent and token.Transparency < 0.1 then
+			if token.Parent and token.Transparency < 0.1 and not self:TokenTaken(token) then
 				local position = token.Position
 				local allowed = true
 				if frame then
@@ -10230,6 +10307,101 @@ function App:AtlasFarmStep(field, generation, options)
 			end
 		end
 	end
+	return { best = best, bestScore = bestScore, link = link, linkScore = linkScore, others = others, pending = pending,
+		candidates = candidates }
+end
+
+-- Walks to the token AtlasFarmStep chose, then marks it so the next steps do not turn back for it.
+function App:CollectChosenToken(chosen, field, generation, character, hazards, options, frame, refreshHazards, hazardInterval)
+	local token, icon, detour = chosen[1], chosen[2], chosen[3]
+	self.SeenTokens[token] = os.clock()
+	local arrived
+	if not options.combatIcons and Logic.tweenLoot(self.Config, icon) then
+		arrived = self:MoveTo(token.Position, generation, true, nil, options.interrupt)
+	elseif detour then
+		arrived = self:WalkFieldDetour(field, token, generation, character, hazards, options.radius, options.interrupt, options.edge, refreshHazards, hazardInterval)
+	elseif frame then
+		arrived = self:WalkFieldPoint(token.Position, generation, character, token, hazards, options.radius, options.interrupt, refreshHazards, hazardInterval)
+	else
+		arrived = self:WalkBossPoint(token.Position, generation, options.radius or 2, character, options.interrupt, true, token)
+	end
+	local _, _, reached = self:Character()
+	if not arrived then
+		self.SeenTokens[token] = os.clock() + 1
+	elseif not token.Parent or (reached and (token.Position - reached.Position).Magnitude <= 6) then
+		-- Reached: it is ours, though it stays on screen for about a second while it rises (App:TokenTaken).
+		self.SeenTokens[token] = os.clock() + 2
+	end
+	self:ObserveTokenPickup(token, generation)
+end
+
+function App:AtlasFarmStep(field, generation, options)
+	local character = options.character or select(1, self:Character())
+	if not self:BossAlive(character, generation) or (options.interrupt and options.interrupt()) then
+		return false, false
+	end
+	local inField = field and not options.ignorefield
+	if inField and not options.skipFieldApproach then
+		-- Atlas returns to the field before every step.
+		local _, _, current = self:Character()
+		local zone = self:Field(current.Position)
+		if (zone ~= field or math.abs(current.Position.Y - field.Position.Y) >= 12) and not self:GoToField(field, generation) then
+			return false, false
+		end
+	end
+	local _, _, root = self:Character()
+	if not root then
+		return false, false
+	end
+	if options.dig then
+		self:Dig()
+	end
+	local function refreshHazards()
+		local hazards = self:Hazards()
+		local extra = options.avoid
+		if type(extra) == "function" then
+			extra = extra(self)
+		end
+		for _, hazard in ipairs(extra or {}) do
+			hazards[#hazards + 1] = hazard
+		end
+		return hazards
+	end
+	local hazards = refreshHazards()
+	local hazardInterval = options.combatIcons and 0.05 or nil
+	if inField
+		and (options.combatIcons or not options.skipFieldApproach or self:Field(root.Position) == field)
+		and self:EscapeFieldMobs(field, generation, character, hazards, refreshHazards, options.interrupt)
+	then
+		return false, true
+	end
+	local rewards = self:RewardIcons()
+	self.TokenIconCache = self.TokenIconCache or {}
+	local iconCache = self.TokenIconCache
+	local frame, halfX, halfZ
+	if inField then
+		frame = field.CFrame
+		halfX, halfZ = field.Size.X / 2 + (options.edge or 1), field.Size.Z / 2 + (options.edge or 1)
+	end
+	local rootPosition, now = root.Position, os.clock()
+	local origin, range = options.origin, options.range
+	-- Sprout loot uses the fixed loot order and group scoring (Logic.pickLoot) instead of nearest-first.
+	local sprout = options.loot and options.sprout
+	local lootValues = self:LootValues()
+	-- A move that fails instantly must still yield, or a farming loop would never let a frame pass.
+	local function settle()
+		if os.clock() == now then
+			Services.RunService.Heartbeat:Wait()
+		end
+	end
+	local found = self:FieldTokenScan({
+		options = options, frame = frame, halfX = halfX, halfZ = halfZ, origin = origin, range = range,
+		rootPosition = rootPosition, now = now, hazards = hazards, sprout = sprout, lootValues = lootValues,
+		rewards = rewards, iconCache = iconCache,
+	})
+	local best, bestScore, link, linkScore, others, pending = found.best, found.bestScore, found.link, found.linkScore,
+		found.others, found.pending
+	local candidates = found.candidates
 	if sprout then
 		best = self:PickSproutLoot(candidates, rootPosition, character, hazards, frame)
 	end
@@ -10270,22 +10442,7 @@ function App:AtlasFarmStep(field, generation, options)
 		end
 	end
 	if chosen then
-		local token, icon, detour = chosen[1], chosen[2], chosen[3]
-		self.SeenTokens[token] = os.clock()
-		local arrived
-		if not options.combatIcons and Logic.tweenLoot(self.Config, icon) then
-			arrived = self:MoveTo(token.Position, generation, true, nil, options.interrupt)
-		elseif detour then
-			arrived = self:WalkFieldDetour(field, token, generation, character, hazards, options.radius, options.interrupt, options.edge, refreshHazards, hazardInterval)
-		elseif frame then
-			arrived = self:WalkFieldPoint(token.Position, generation, character, token, hazards, options.radius, options.interrupt, refreshHazards, hazardInterval)
-		else
-			arrived = self:WalkBossPoint(token.Position, generation, options.radius or 2, character, options.interrupt, true, token)
-		end
-		if not arrived then
-			self.SeenTokens[token] = os.clock() + 1
-		end
-		self:ObserveTokenPickup(token, generation)
+		self:CollectChosenToken(chosen, field, generation, character, hazards, options, frame, refreshHazards, hazardInterval)
 		settle()
 		return true, pending
 	end
@@ -10322,14 +10479,20 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 	options.loot, options.character = true, character
 	local started, collected = os.clock(), self.Stats.s.tokens
 	local minimum, finish, busy = options.minSeconds or math.min(seconds, 5), started + seconds + 15, started
+	-- R8: with a report waiting, the window closes the moment no wanted drop is left, so the hop starts at once.
+	local reportCheckAt, reportWaiting = 0, false
 	while self:BossAlive(character, generation) do
 		local moved, pending = self:AtlasFarmStep(field, generation, options)
 		local now = os.clock()
 		if moved or pending then
 			busy = now
 		end
+		if now >= reportCheckAt then
+			reportCheckAt = now + 1
+			reportWaiting = self.Config ~= nil and self.Config.room ~= "" and Backend ~= nil and Backend:NextEvent() ~= nil
+		end
 		local elapsed = now - started
-		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5)) then
+		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5) or (reportWaiting and elapsed >= 1)) then
 			self:CancelMovement()
 			return self.Stats.s.tokens - collected, true
 		end
@@ -10717,11 +10880,6 @@ function App:ManageBosses(generation, interrupt)
 	return self:IsRunning(generation)
 end
 
-function App:PerformanceEnabled()
-	local c = self.Config
-	return c.antialag or c.hideeffects or c.hidetokens or c.hideactors or c.hidescenery or c.hideballoons
-end
-
 -- Guards put a changed property back if the game resets it. They listen to that one property only: a guard on
 -- object.Changed ran Lua for every CFrame step of every moving part (bees, tokens), which cost more frames than
 -- Anti Lag saved. Records of destroyed objects are dropped by App:PrunePerformance.
@@ -10762,8 +10920,16 @@ function App:WatchPerformance(object, property)
 	return guard
 end
 
--- The game never puts these back, so they need no guard (Anti Lag sets them on every part in the map).
-local UNGUARDED = { Material = true, Reflectance = true }
+-- Visual settings, in two kinds.
+-- * Put back when turned off: quality level, lighting, water, the game's own UI, 3D rendering. A few objects only,
+--   recorded by App:ChangeProperty and guarded by App:WatchPerformance.
+-- * One way, as Atlas does it: Anti Lag destroys scenery and flattens the map once per server; the Hide options destroy
+--   or hide what they cover, including what appears later, through a handful of folder connections. Nothing is
+--   recorded, so turning one off takes effect in the next server (the script reloads on every hop).
+-- The old version recorded and watched every object in the map and every new one (bee buff sparkles, token sparkles,
+-- player flames: dozens a second, checked live), which wore the game down over a long session (user report: 3 FPS
+-- after a day with Anti Lag on).
+
 function App:ChangeProperty(object, property, value)
 	local ok, original = pcall(function()
 		return object[property]
@@ -10771,9 +10937,6 @@ function App:ChangeProperty(object, property, value)
 	if not ok then
 		return false
 	end
-	-- Strong tables. With weak keys, Roblox drops an Instance key once Lua holds no other reference to it, even while
-	-- the object is still in the map, and its original value went with it: turning a setting off then left parts
-	-- smooth plastic and bees hidden until a rejoin. Destroyed objects are dropped by App:PrunePerformance.
 	self.PerformanceTargets = self.PerformanceTargets or {}
 	local properties = self.PerformanceChanges[object]
 	if not properties then
@@ -10788,13 +10951,8 @@ function App:ChangeProperty(object, property, value)
 		targets = {}
 		self.PerformanceTargets[object] = targets
 	end
-	local setting = targets[property]
-	if not setting then
-		setting = {}
-		targets[property] = setting
-	end
-	setting.value, setting.sweep = value, self.PerformanceSweep
-	local guard = self:WatchPerformance(object, not UNGUARDED[property] and property or nil)
+	targets[property] = { value = value }
+	local guard = self:WatchPerformance(object, property)
 	guard.writing = true
 	local changed = pcall(function()
 		if object[property] ~= value then
@@ -10808,8 +10966,53 @@ function App:ChangeProperty(object, property, value)
 	return changed
 end
 
+-- Puts one changed property back and stops guarding it.
+function App:RevertProperty(object, property)
+	local properties = self.PerformanceChanges[object]
+	if not properties or properties[property] == nil then
+		return
+	end
+	local guard = self.PerformanceGuards and self.PerformanceGuards[object]
+	local connection = guard and guard.connections[property]
+	if connection then
+		connection:Disconnect()
+		guard.connections[property], guard.watched[property] = nil, nil
+	end
+	local original = properties[property]
+	properties[property] = nil
+	if self.PerformanceTargets and self.PerformanceTargets[object] then
+		self.PerformanceTargets[object][property] = nil
+	end
+	pcall(function()
+		object[property] = original
+	end)
+	if next(properties) == nil then
+		self.PerformanceChanges[object] = nil
+	end
+end
+
+-- Sets a property while `on`, puts it back otherwise.
+function App:SetVisual(object, property, value, on)
+	if object == nil then
+		return
+	end
+	if on then
+		self:ChangeProperty(object, property, value)
+	else
+		self:RevertProperty(object, property)
+	end
+end
+
+function App:StopVisualWatchers()
+	for _, connection in pairs(self.VisualConnections or {}) do
+		pcall(connection.Disconnect, connection)
+	end
+	self.VisualConnections = {}
+end
+
 function App:RestorePerformance()
-	self.PerformanceSweep = (self.PerformanceSweep or 0) + 1 -- stops a sweep still running
+	self.PerformanceSweep = (self.PerformanceSweep or 0) + 1 -- stops a pass still running
+	self:StopVisualWatchers()
 	for _, guard in pairs(self.PerformanceGuards or {}) do
 		for _, connection in pairs(guard.connections) do
 			connection:Disconnect()
@@ -10817,6 +11020,8 @@ function App:RestorePerformance()
 	end
 	if self.PerformanceGuards then
 		table.clear(self.PerformanceGuards)
+	end
+	if self.PerformanceTargets then
 		table.clear(self.PerformanceTargets)
 	end
 	for object, properties in pairs(self.PerformanceChanges) do
@@ -10832,224 +11037,244 @@ function App:RestorePerformance()
 	end)
 end
 
--- Release only properties that the current settings no longer control.
-function App:ReleaseUnusedVisuals(object, originals, sweep)
-	local targets = self.PerformanceTargets and self.PerformanceTargets[object]
-	local guard = self.PerformanceGuards and self.PerformanceGuards[object]
-	if not targets then return end
-	for property, setting in pairs(targets) do
-		if setting.sweep ~= sweep then
-			targets[property] = nil
-			local connection = guard and guard.connections[property]
-			if connection then connection:Disconnect() end
-			if guard then
-				guard.connections[property], guard.watched[property] = nil, nil
-			end
-			local original = originals[property]
-			originals[property] = nil
-			pcall(function() object[property] = original end)
-		end
+-- Atlas 1.2's "Destroy Decorations" list (workspace children, then Decorations children). Nothing here is used by
+-- the script: routes, raycasts and boss approaches either ignore these or check whether they still exist.
+local DESTROY_WORKSPACE = {
+	"Amulets", "Shell Amulets", "Stickbug Amulets", "BallArrowFolder", "BoostBalls", "Campsite", "ClassicMinigame",
+	"Cubs", "Faces", "FieldDecos", "Frame", "Frogs", "Goo", "Paths", "Invisible Walls", "Leaderboards", "Territories",
+	"TheGamesEvent", "TheGames_WideBanners", "Bee Bear Hive", "Noob Bear", "OnettNPC", "Pro Bear", "Top Bear",
+	"BuckoAtHQ", "RileyAtHQ", "Honey", "Lion",
+}
+local DESTROY_DECORATIONS = {
+	"35ZoneCave", "BubbleWandChimney", "TreatBooth", "Coconut Field", "Pepper Patch", "Pine Tree", "SpiderCave",
+	"Petal Shop", "JumpGames", "PEggMaze",
+}
+local DECORATION_PATTERNS = { "Dandelion", "Clover", "Rose", "Sign", "Glider" }
+local MISC_NAMES = { Bamboo = true, Bush = true, Mushroom = true }
+-- Route points that stand on the Treat Booth; Atlas drops them when it destroys decorations, and so do we.
+Logic.ATLAS_DECORATION_NODES = { 3263, 3264, 3265 }
+
+local function destroy(parent, name)
+	local object = parent and parent:FindFirstChild(name)
+	if object then
+		pcall(object.Destroy, object)
+		return 1
 	end
-	if next(originals) == nil then
-		self.PerformanceChanges[object], self.PerformanceTargets[object] = nil, nil
-		if guard then self.PerformanceGuards[object] = nil end
-	end
+	return 0
 end
 
-function App:QueuePerformanceObject(object)
-	self.PendingPerformance = self.PendingPerformance or {}
-	self.PendingPerformance[object] = true
-	if self.PerformanceQueued then
-		return
+-- Returns how many objects it destroyed.
+function App:DestroyDecorations()
+	local count = 0
+	for _, name in ipairs(DESTROY_WORKSPACE) do
+		count += destroy(workspace, name)
 	end
-	self.PerformanceQueued = true
-	task.defer(function()
-		self.PerformanceQueued = false
-		local pending = self.PendingPerformance
-		self.PendingPerformance = nil
-		if not self:OwnsClient() then
-			return
-		end
-		for object in pairs(pending) do
-			if object.Parent then
-				pcall(self.ApplyObjectPerformance, self, object)
+	count += destroy(workspace:FindFirstChild("Map"), "Fences")
+	count += destroy(workspace:FindFirstChild("HiveDeco"), "HiveModels")
+	local decorations = workspace:FindFirstChild("Decorations")
+	if decorations then
+		local misc = decorations:FindFirstChild("Misc")
+		for _, child in ipairs(misc and misc:GetChildren() or {}) do
+			if MISC_NAMES[child.Name] or child.Name:find("Blue Flower", 1, true) then
+				pcall(child.Destroy, child)
+				count += 1
 			end
 		end
-	end)
+		for _, name in ipairs(DESTROY_DECORATIONS) do
+			count += destroy(decorations, name)
+		end
+		for _, child in ipairs(decorations:GetChildren()) do
+			local name = child.Name
+			local match = name == "ShopWord"
+			for _, pattern in ipairs(DECORATION_PATTERNS) do
+				match = match or name:find(pattern, 1, true) ~= nil
+			end
+			if match then
+				pcall(child.Destroy, child)
+				count += 1
+			end
+		end
+	end
+	for _, child in ipairs(workspace:GetChildren()) do
+		if child:IsA("BasePart") and child.CollisionGroup == "BoostBallBarrier" then
+			pcall(child.Destroy, child)
+			count += 1
+		end
+	end
+	self.DecorationsDestroyed = true
+	if self.AtlasGraph then
+		Logic.atlasRemoveNodes(self.AtlasGraph, Logic.ATLAS_DECORATION_NODES)
+	end
+	return count
 end
 
-function App:ApplyObjectPerformance(object)
-	local config = self.Config
-	if
-		object:IsA("ScreenGui")
-		and object.Name == "ScreenGui"
-		and object.Parent == Player:FindFirstChild("PlayerGui")
-	then
-		if config.hidegameui then
-			self:ChangeProperty(object, "Enabled", false)
-		end
-		return
-	end
-	local tokens, effects, actors, scenery, balloons, flowers = false, false, false, false, false, false
-	local parent = object
-	while parent and parent ~= workspace do
-		local name = parent.Name
-		if
-			name == "Collectibles"
-			or name == "TreasureCollectibles"
-			or name == "DupedTokens"
-			or name == "DupedCollectibles"
-		then
-			tokens = true
-		end
-		if
-			name == "Particles"
-			or name == "GlitchParticlesFolder"
-			or name == "Marks"
-			or name == "PreciseTargets"
-			or name == "BrickBlooms"
-		then
-			effects = true
-		end
-		if name == "Bees" or name == "NPCBees" then
-			actors = true
-		end
-		if name == "Flowers" then
-			flowers = true
-		end
-		if
-			name == "Decorations"
-			or name == "FieldDecos"
-			or name == "HiveDeco"
-			or name == "Invisible Walls"
-			or name == "Amulets"
-			or name == "Shell Amulets"
-			or name == "Stickbug Amulets"
-			or name == "Leaderboards"
-			or name == "TheGames_WideBanners"
-			or name == "BallArrowFolder"
-			or (name == "Fences" and parent.Parent == workspace:FindFirstChild("Map"))
-		then
-			scenery = true
-		end
-		if name == "FieldBalloons" then
-			balloons = true
-		end
-		if config.hideactors and parent:IsA("Model") then
-			local owner = Services.Players:GetPlayerFromCharacter(parent)
-			if owner and owner ~= Player then
-				actors = true
-			end
-		end
-		parent = parent.Parent
-	end
-	local hidden = (config.hidetokens and tokens)
-		or (config.hideeffects and effects)
-		or (config.hideactors and actors)
-		or (config.hidescenery and (scenery or flowers))
-		or (config.hideballoons and balloons)
-	if object:IsA("BasePart") then
-		if config.antialag then
-			self:ChangeProperty(object, "Material", Enum.Material.SmoothPlastic)
-			self:ChangeProperty(object, "Reflectance", 0)
-		end
-		-- Some scenery is also walkable geometry, including the Stump.
-		local sceneryOnly = config.hidescenery and scenery and not (flowers or tokens or effects or actors or balloons)
-		if hidden and not (sceneryOnly and object.CanCollide) then
-			self:ChangeProperty(object, "LocalTransparencyModifier", 1)
-		end
-		if config.hidescenery and object.CollisionGroup == "BoostBallBarrier" then
-			self:ChangeProperty(object, "CanCollide", false)
-			self:ChangeProperty(object, "CanQuery", false)
-			self:ChangeProperty(object, "LocalTransparencyModifier", 1)
-		end
-	elseif object:IsA("Decal") or object:IsA("Texture") then
-		-- Only the Hide options hide pictures. Anti Lag used to hide every decal outside tokens, which blanked the bees
-		-- (their faces and stripes are decals) and the flowers even with "Hide players & bees" and "Hide flowers" off.
-		-- LocalTransparencyModifier, not Transparency: the game rewrites every flower picture's Transparency to show
-		-- its pollen (about 440 writes a second, checked live), so a Transparency guard flickered the flowers back for
-		-- a frame each time and ran Lua on every write. The game never touches LocalTransparencyModifier.
-		if hidden
-			and not self:ChangeProperty(object, "LocalTransparencyModifier", 1)
-		then
-			self:ChangeProperty(object, "Transparency", 1)
-		end
-	elseif object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Beam") then
-		if hidden or config.hideeffects then
-			self:ChangeProperty(object, "Transparency", NumberSequence.new(1))
-			if object.Name ~= "PuffshroomSpores" then
-				self:ChangeProperty(object, "Enabled", false)
-			end
-		end
-	elseif object:IsA("BillboardGui") or object:IsA("SurfaceGui") then
-		if hidden or (config.antialag and object.Name:lower():find("pollen", 1, true)) then
-			self:ChangeProperty(object, "Enabled", false)
-		end
-	elseif object:IsA("GuiObject") then
-		if hidden then
-			self:ChangeProperty(object, "Visible", false)
-		end
-	elseif object:IsA("PostEffect") or object:IsA("Light") then
-		if hidden or config.hideeffects or config.antialag then
-			self:ChangeProperty(object, "Enabled", false)
-		end
-	elseif object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles") or object:IsA("Explosion") then
-		if hidden or config.hideeffects then
-			self:ChangeProperty(object, object:IsA("Explosion") and "Visible" or "Enabled", false)
+-- What the one-way map pass leaves alone: things the script reads, and the game's moving actors.
+local function keepObject(object, keep)
+	for _, folder in ipairs(keep) do
+		if object:IsDescendantOf(folder) then
+			return true
 		end
 	end
+	local model = object:FindFirstAncestorOfClass("Model")
+	return model ~= nil and Services.Players:GetPlayerFromCharacter(model) ~= nil
 end
 
--- Anti Lag and No effects touch every object in the map. Done in one go at startup, that froze the game for seconds
--- in every server (the script reloads on each hop) before hunting could start. The sweep runs in the background
--- instead, a few milliseconds per frame (a fixed 1,500 objects a frame cost slow phones visible frame drops);
--- new objects are still handled as they appear (QueuePerformanceObject).
+-- One pass over the map (Atlas "Destroy Textures"): plain materials, decals, textures and particle emitters
+-- destroyed. A few milliseconds per frame, so it never freezes a slow phone; a newer pass or an unload stops it.
 local PERFORMANCE_BUDGET, PERFORMANCE_CHECK = 0.004, 25
-function App:SweepPerformance()
+function App:FlattenMap()
 	local sweep = self.PerformanceSweep
 	task.spawn(function()
+		local keep = {}
+		for _, name in ipairs({ "Collectibles", "TreasureCollectibles", "Particles", "Toys", "Planters", "Sprouts", "Bees",
+			"NPCBees", "Monsters", "Gadgets" }) do
+			local folder = workspace:FindFirstChild(name)
+			if folder then
+				keep[#keep + 1] = folder
+			end
+		end
 		local started, visited = os.clock(), 0
-		local function active()
-			if visited > 0 and visited % PERFORMANCE_CHECK == 0 and os.clock() - started >= PERFORMANCE_BUDGET then
+		for _, object in ipairs(workspace:GetDescendants()) do
+			if visited % PERFORMANCE_CHECK == 0 and os.clock() - started >= PERFORMANCE_BUDGET then
 				task.wait()
 				started = os.clock()
-			end
-			visited += 1
-			return self.PerformanceSweep == sweep and self:OwnsClient()
-		end
-		if self:PerformanceEnabled() then
-			for _, root in ipairs({ workspace, Services.Lighting }) do
-				for _, object in ipairs(root:GetDescendants()) do
-					if not active() then return end
-					if object.Parent then
-						pcall(self.ApplyObjectPerformance, self, object)
-					end
+				if self.PerformanceSweep ~= sweep or not self:OwnsClient() then
+					return
 				end
 			end
-		end
-		-- A snapshot: objects that appear while this loop yields add keys, and adding keys to a table being
-		-- walked with pairs is undefined (it can skip entries or stop the walk with an error).
-		local changed = {}
-		for object, originals in pairs(self.PerformanceChanges) do
-			changed[#changed + 1] = { object, originals }
-		end
-		for _, entry in ipairs(changed) do
-			if not active() then return end
-			if self.PerformanceChanges[entry[1]] == entry[2] then
-				self:ReleaseUnusedVisuals(entry[1], entry[2], sweep)
+			visited += 1
+			if object.Parent and not keepObject(object, keep) then
+				pcall(function()
+					if object:IsA("BasePart") then
+						if object.CollisionGroup == "BoostBallBarrier" then
+							object:Destroy()
+						else
+							object.Material, object.Reflectance = Enum.Material.Plastic, 0
+						end
+					elseif object:IsA("Decal") or object:IsA("Texture") then
+						object:Destroy()
+					elseif object:IsA("ParticleEmitter") and object.Name ~= "PuffshroomSpores" then
+						object:Destroy()
+					end
+				end)
 			end
 		end
 	end)
 end
 
--- Drops the records of destroyed objects (tokens and particles come and go all the time) so the strong tables
--- above do not grow for the whole session. Called from the scheduler every minute.
+function App:WatchVisual(signal, handler)
+	self.VisualConnections = self.VisualConnections or {}
+	local connection = signal:Connect(function(...)
+		pcall(handler, ...)
+	end)
+	table.insert(self.VisualConnections, connection)
+	return connection
+end
+
+local EFFECTS = { ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true }
+local function quiet(object)
+	if EFFECTS[object.ClassName] then
+		object.Enabled = false
+	end
+end
+
+local function hidePart(object)
+	if object:IsA("BasePart") then
+		object.LocalTransparencyModifier = 1
+	elseif object:IsA("Decal") or object:IsA("Texture") then
+		object.Transparency = 1
+	else
+		quiet(object)
+	end
+end
+
+-- Hide options. Each sets up its folder connections once per server; App:ApplyPerformance drops them all when the
+-- settings change and sets up the ones still on, so a hide option turned off stops affecting new objects at once.
+function App:StartVisualWatchers()
+	self:StopVisualWatchers()
+	local config = self.Config
+	local function each(folder, handler)
+		if not folder then
+			return
+		end
+		for _, object in ipairs(folder:GetDescendants()) do
+			pcall(handler, object)
+		end
+		self:WatchVisual(folder.DescendantAdded, handler)
+	end
+	if config.hideactors then
+		local bees = workspace:FindFirstChild("Bees")
+		if bees then
+			bees:ClearAllChildren()
+			self:WatchVisual(bees.ChildAdded, function(child)
+				Services.RunService.Heartbeat:Wait()
+				child:Destroy()
+			end)
+		end
+		local function dropCharacter(character)
+			Services.RunService.Heartbeat:Wait()
+			character:Destroy()
+		end
+		for _, player in ipairs(Services.Players:GetPlayers()) do
+			if player ~= Player then
+				if player.Character then
+					pcall(dropCharacter, player.Character)
+				end
+				self:WatchVisual(player.CharacterAdded, dropCharacter)
+			end
+		end
+		self:WatchVisual(Services.Players.PlayerAdded, function(player)
+			self:WatchVisual(player.CharacterAdded, dropCharacter)
+		end)
+	end
+	if config.hidetokens then
+		for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+			each(workspace:FindFirstChild(name), hidePart)
+		end
+	end
+	if config.hideeffects then
+		each(workspace:FindFirstChild("Particles"), hidePart)
+		local flames = workspace:FindFirstChild("PlayerFlames")
+		if flames then
+			flames:ClearAllChildren()
+			self:WatchVisual(flames.ChildAdded, function(child)
+				Services.RunService.Heartbeat:Wait()
+				child:Destroy()
+			end)
+		end
+		if not config.hideactors then
+			each(workspace:FindFirstChild("Bees"), function(object)
+				if EFFECTS[object.ClassName] then
+					object:Destroy()
+				end
+			end)
+		end
+		if not config.hidetokens then
+			for _, name in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+				each(workspace:FindFirstChild(name), quiet)
+			end
+		end
+	end
+	if config.hideballoons then
+		local balloons = workspace:FindFirstChild("Balloons")
+		destroy(balloons, "FieldBalloons")
+		if balloons then
+			self:WatchVisual(balloons.ChildAdded, function(child)
+				if child.Name == "FieldBalloons" then
+					child:Destroy()
+				end
+			end)
+		end
+	end
+end
+
+-- Drops the guard records of objects that left the game (only a few are ever guarded now).
 function App:PrunePerformance()
 	for _, map in ipairs({ self.PerformanceChanges, self.PerformanceTargets or {}, self.PerformanceGuards or {} }) do
 		local gone = {}
 		for object in pairs(map) do
 			local ok, parent = pcall(function() return object.Parent end)
-			if not ok or parent == nil then gone[#gone + 1] = object end
+			if not ok or (parent == nil and object ~= Services.Lighting) then gone[#gone + 1] = object end
 		end
 		for _, object in ipairs(gone) do
 			local guard = map == self.PerformanceGuards and map[object]
@@ -11085,40 +11310,47 @@ function App:ApplyPerformance()
 	end
 	self.PerformanceSweep = (self.PerformanceSweep or 0) + 1
 	local config = self.Config
-	-- Anti Lag no longer writes the game's own settings table (Settings.PollenPopUps): that is the game's data, and the
-	-- pollen numbers are already hidden by disabling their billboards below.
-	if config.antialag then
-		pcall(function()
-			self:ChangeProperty(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01)
-		end)
-		for property, value in pairs({ GlobalShadows = false, FogStart = 100000, FogEnd = 100000, Brightness = 0 }) do
-			self:ChangeProperty(Services.Lighting, property, value)
-		end
-		local terrain = workspace:FindFirstChildOfClass("Terrain")
-		if terrain then
-			for property, value in pairs({
-				WaterWaveSize = 0,
-				WaterWaveSpeed = 0,
-				WaterReflectance = 0,
-				WaterTransparency = 1,
-			}) do
-				self:ChangeProperty(terrain, property, value)
-			end
+	local lag = config.antialag == true
+	-- The game's own settings table (Settings.PollenPopUps) is left alone: that is the game's data.
+	pcall(function()
+		self:SetVisual(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01, lag)
+	end)
+	for property, value in pairs({ GlobalShadows = false, FogStart = 100000, FogEnd = 100000, Brightness = 0 }) do
+		self:SetVisual(Services.Lighting, property, value, lag)
+	end
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	for property, value in pairs({ WaterWaveSize = 0, WaterWaveSpeed = 0, WaterReflectance = 0, WaterTransparency = 1 }) do
+		self:SetVisual(terrain, property, value, lag)
+	end
+	for _, effect in ipairs(Services.Lighting:GetChildren()) do
+		if effect:IsA("PostEffect") then
+			self:SetVisual(effect, "Enabled", false, lag or config.hideeffects == true)
 		end
 	end
 	local gui = Player:FindFirstChild("PlayerGui")
-	local screen = gui and gui:FindFirstChild("ScreenGui")
-	if screen then
-		self:ApplyObjectPerformance(screen)
+	self:SetVisual(gui and gui:FindFirstChild("ScreenGui"), "Enabled", false, config.hidegameui == true)
+	-- One way, once per server.
+	if lag and not self.MapFlattened then
+		self.MapFlattened = true
+		local destroyed = self:DestroyDecorations()
+		self:FlattenMap()
+		self:Log("Anti Lag: destroyed " .. destroyed .. " scenery objects for this server")
 	end
-	if self:PerformanceEnabled() or next(self.PerformanceChanges) then
-		self:SweepPerformance()
+	if config.hidescenery and not self.FlowersDestroyed then
+		self.FlowersDestroyed = true
+		local flowers = workspace:FindFirstChild("Flowers")
+		if flowers then
+			pcall(flowers.Destroy, flowers)
+		end
+		if not self.DecorationsDestroyed then
+			self:DestroyDecorations()
+		end
 	end
+	self:StartVisualWatchers()
 	pcall(function()
 		Services.RunService:Set3dRenderingEnabled(not config.hide3d)
 	end)
 end
-
 -- Interface ----------------------------------------------------------------------------------------
 -- Built entirely in code with the original BubbleHop look: a 600px window with a 162px sidebar,
 -- compact 24px rows, pill switches, filled-bar sliders and full-width dropdown buttons.
@@ -13008,6 +13240,11 @@ function App:NoteTake(outcome)
 	if take and take.age and (outcome == "kill" or outcome == "gone") then
 		takes[outcome .. "age"] = Logic.number(takes[outcome .. "age"], 0, 0) + take.age
 	end
+	-- R6: kill chance by level band, for reports the Main actually fought (gone and failed joins say nothing about it).
+	if take and take.kind == "vic" and take.lvl and (outcome == "kill" or outcome == "lost" or outcome == "died" or outcome == "timeout") then
+		self.Stats.vicodds = Logic.noteVicOdds(type(self.Stats.vicodds) == "table" and self.Stats.vicodds or {}, take.lvl,
+			take.gifted, outcome == "kill")
+	end
 	self.Stats.s.takes = takes
 	self.Take = nil
 end
@@ -13024,7 +13261,7 @@ function App:ArriveTake()
 		return
 	end
 	local age = tonumber(take.reported) and math.clamp(os.time() - take.reported, 0, 3600) or nil
-	self.Take = { kind = take.kind, arrived = os.clock(), age = age }
+	self.Take = { kind = take.kind, arrived = os.clock(), age = age, lvl = tonumber(take.lvl), gifted = take.gifted == true }
 	-- Hop decision to arrival (plan target: under 12 s median), summed as hopsum / hops.
 	if tonumber(take.sent) then
 		local takes = type(self.Stats.s.takes) == "table" and self.Stats.s.takes or {}
@@ -13147,7 +13384,8 @@ end
 function App:TakeReport(event, generation)
 	-- A searcher holding a slot in a full server leaves when it sees our take message.
 	self.HopHold = event.hold == true
-	self.Stats.take = { job = event.job, kind = event.kind, reported = event.last, sent = os.time(), room = self.Config.room }
+	self.Stats.take = { job = event.job, kind = event.kind, reported = event.last, sent = os.time(), room = self.Config.room,
+		lvl = event.lvl, gifted = event.gifted or nil }
 	if self.ReportWaitingSince then
 		local takes = type(self.Stats.s.takes) == "table" and self.Stats.s.takes or {}
 		takes.waitsum = Logic.number(takes.waitsum, 0, 0) + math.floor(os.clock() - self.ReportWaitingSince + 0.5)
@@ -13205,7 +13443,29 @@ local RECORDED_TASKS = { loot = true, sprout = true, fight = true, chores = true
 local TASK_RECORD_SECONDS = 600
 
 -- What the scheduler sees right now (the inputs of Logic.pickTask), plus the target and report it saw.
+-- R9: seconds run and seconds spent waiting for searcher reports, for the dashboard's searcher advice.
+function App:CountRunTime()
+	local now = os.clock()
+	local elapsed = math.min(now - (self.RunClockAt or now), 5)
+	self.RunClockAt = now
+	if elapsed <= 0 then
+		return
+	end
+	local idle = self.Status == "Waiting for searcher reports"
+	self.RunCarry = (self.RunCarry or 0) + elapsed
+	self.IdleCarry = (self.IdleCarry or 0) + (idle and elapsed or 0)
+	if self.RunCarry >= 1 then
+		local takes = type(self.Stats.s.takes) == "table" and self.Stats.s.takes or {}
+		local run, waited = math.floor(self.RunCarry), math.floor(self.IdleCarry)
+		takes.runsum = Logic.number(takes.runsum, 0, 0) + run
+		takes.idlesum = Logic.number(takes.idlesum, 0, 0) + waited
+		self.RunCarry, self.IdleCarry = self.RunCarry - run, self.IdleCarry - waited
+		self.Stats.s.takes = takes
+	end
+end
+
 function App:SchedulerState(ran)
+	self:CountRunTime()
 	if os.clock() >= (self.NextStingerCheck or 0) then
 		self.NextStingerCheck = os.clock() + 5
 		self:ReconcileStingers()
@@ -13818,87 +14078,8 @@ function App:ApplyWalkSpeed(humanoid)
 	end
 end
 
-function App:Maintenance()
-	self:Connect(Services.RunService.PreSimulation, function()
-		local character, humanoid = self:Character()
-		if not character then
-			return
-		end
-		if self.Moving then
-			for part in pairs(self:CharacterParts(character)) do
-				if part.Parent then
-					if self.Collision[part] == nil then
-						self.Collision[part] = part.CanCollide
-					end
-					part.CanCollide = false
-				end
-			end
-		end
-		self:ApplyWalkSpeed(humanoid)
-	end)
-	self:Connect(Player.CharacterAdded, function(character)
-		self:DestroyBossRamp()
-		self.SprinklerField = nil
-		self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = nil, nil, nil
-		self:CharacterParts(character)
-	end)
-	self:Connect(Player.Idled, function()
-		pcall(function()
-			Services.VirtualUser:CaptureController()
-			Services.VirtualUser:ClickButton2(Vector2.zero)
-		end)
-	end)
-	self:Connect(Player.OnTeleport, function(state, placeId)
-		if not self.Hopping or placeId ~= PLACE_ID then
-			return
-		end
-		if state == Enum.TeleportState.InProgress then
-			self.TeleportInProgress = true
-		elseif state == Enum.TeleportState.Failed then
-			self.TeleportFailed = true
-		end
-	end)
-	self:Connect(Services.TeleportService.TeleportInitFailed, function(player, result, message)
-		if player == Player and self.Hopping then
-			self.TeleportFailed = true
-			self.TeleportFull = self.TeleportFull or Logic.serverFull(result, message)
-			self:Log("Teleport failed " .. tostring(message))
-		end
-	end)
-	pcall(function()
-		self:Connect(Services.GuiService.ErrorMessageChanged, function(message)
-			if
-				self.Running
-				and message
-				and message ~= ""
-				and not self.Hopping
-				and not Logic.serverFull(nil, message)
-			then
-				task.spawn(function()
-					self:Hop(self.Generation, nil, true)
-				end)
-			end
-		end)
-	end)
-	self:Connect(workspace.DescendantAdded, function(object)
-		if self:PerformanceEnabled() then
-			self:QueuePerformanceObject(object)
-		end
-	end)
-	self:Connect(Services.Lighting.DescendantAdded, function(object)
-		if self.Config.antialag or self.Config.hideeffects then
-			self:QueuePerformanceObject(object)
-		end
-	end)
-	local playerGui = Player:FindFirstChild("PlayerGui")
-	if playerGui then
-		self:Connect(playerGui.ChildAdded, function(object)
-			if self.Config.hidegameui and object.Name == "ScreenGui" then
-				self:QueuePerformanceObject(object)
-			end
-		end)
-	end
-
+-- Background loops: the sprout collector, UI and save, room polls, heartbeat, dashboard polls.
+function App:StartWorkers()
 	table.insert(
 		self.Workers,
 		task.spawn(function()
@@ -13963,6 +14144,81 @@ function App:Maintenance()
 			end
 		end)
 	)
+end
+
+function App:Maintenance()
+	self:Connect(Services.RunService.PreSimulation, function()
+		local character, humanoid = self:Character()
+		if not character then
+			return
+		end
+		if self.Moving then
+			for part in pairs(self:CharacterParts(character)) do
+				if part.Parent then
+					if self.Collision[part] == nil then
+						self.Collision[part] = part.CanCollide
+					end
+					part.CanCollide = false
+				end
+			end
+		end
+		self:ApplyWalkSpeed(humanoid)
+	end)
+	self:Connect(Player.CharacterAdded, function(character)
+		self:DestroyBossRamp()
+		self.SprinklerField = nil
+		self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = nil, nil, nil
+		self:CharacterParts(character)
+	end)
+	self:Connect(Player.Idled, function()
+		pcall(function()
+			Services.VirtualUser:CaptureController()
+			Services.VirtualUser:ClickButton2(Vector2.zero)
+		end)
+	end)
+	self:Connect(Player.OnTeleport, function(state, placeId)
+		if not self.Hopping or placeId ~= PLACE_ID then
+			return
+		end
+		if state == Enum.TeleportState.InProgress then
+			self.TeleportInProgress = true
+		elseif state == Enum.TeleportState.Failed then
+			self.TeleportFailed = true
+		end
+	end)
+	self:Connect(Services.TeleportService.TeleportInitFailed, function(player, result, message)
+		if player == Player and self.Hopping then
+			self.TeleportFailed = true
+			self.TeleportFull = self.TeleportFull or Logic.serverFull(result, message)
+			self:Log("Teleport failed " .. tostring(message))
+		end
+	end)
+	pcall(function()
+		self:Connect(Services.GuiService.ErrorMessageChanged, function(message)
+			if
+				self.Running
+				and message
+				and message ~= ""
+				and not self.Hopping
+				and not Logic.serverFull(nil, message)
+			then
+				task.spawn(function()
+					self:Hop(self.Generation, nil, true)
+				end)
+			end
+		end)
+	end)
+	-- Visual settings watch only the folders they cover (App:StartVisualWatchers), never every new object in the map.
+	local playerGui = Player:FindFirstChild("PlayerGui")
+	if playerGui then
+		self:Connect(playerGui.ChildAdded, function(object)
+			if self.Config.hidegameui and object.Name == "ScreenGui" then
+				task.defer(self.SetVisual, self, object, "Enabled", false, true)
+			end
+		end)
+	end
+
+	self:StartWorkers()
 end
 
 -- Replace an older instance only after all definitions have loaded successfully.
