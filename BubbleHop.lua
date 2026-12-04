@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.22"
+getgenv()._bhMainRelease = "2.15.23"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1382,7 +1382,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.22",
+	Version = "2.15.23",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4851,6 +4851,22 @@ local function gameLoaded()
 		return game:IsLoaded()
 	end)
 	return not ok or loaded == true
+end
+
+-- The game's own modules (ClientStatCache, EggTypes, planters) are required only once the game has loaded and
+-- spawned the character. Required earlier, as an auto-execute script on a slow phone does, a module can run before
+-- the game's own client has, and the game then never finishes loading (user report, mobile). After GAME_START_WAIT
+-- startup goes on anyway, and WaitGameData's rejoin handles a join that never loads.
+local GAME_START_WAIT = 120
+function App:WaitGameStarted(wait)
+	local started = os.clock()
+	while not (gameLoaded() and Player.Character) do
+		if os.clock() - started >= GAME_START_WAIT then
+			return false
+		end
+		(wait or task.wait)(0.5)
+	end
+	return true
 end
 function App:WaitGameData(generation)
 	local started = os.clock()
@@ -13984,6 +14000,9 @@ local loaded, loadError = xpcall(function()
 	App:Load()
 	App.ResumeTimestamp = resumeBeforeReplacement
 	App.StartupStage = "game data"
+	if not App:WaitGameStarted() then
+		App:Log("The game did not finish loading in 2 minutes; starting anyway")
+	end
 	local cacheModule = Storage:WaitForChild("ClientStatCache", 30)
 	assert(cacheModule, "ClientStatCache is unavailable")
 	App.StatCache = require(cacheModule)
