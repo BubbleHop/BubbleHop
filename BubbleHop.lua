@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.30"
+getgenv()._bhMainRelease = "2.15.31"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -203,6 +203,20 @@ end
 function Logic.unexpectedEnd(previous, job, now)
 	return type(previous) == "table" and previous.running == true and previous.job ~= job
 		and type(previous.at) == "number" and now - previous.at >= 0 and now - previous.at <= 900
+end
+
+-- Vicious spike warnings (ReplicatedStorage.ParticleTools.MakeWarningDisk, read live): the disk starts clear
+-- (Transparency 1), fades linearly to solid (0) over its duration (2 s by default) and is removed when the spike fires.
+-- Seconds until it fires, from its transparency now and when first seen; the fade rate gives the real duration.
+Logic.SPIKE_DEFAULT_DURATION = 2
+function Logic.spikeFiresIn(transparency, firstTransparency, firstSeen, now)
+	transparency = math.clamp(tonumber(transparency) or 0, 0, 1)
+	local faded, elapsed = (tonumber(firstTransparency) or 1) - transparency, now - (tonumber(firstSeen) or now)
+	local rate = 1 / Logic.SPIKE_DEFAULT_DURATION
+	if faded >= 0.1 and elapsed >= 0.1 then
+		rate = math.clamp(faded / elapsed, 1 / 6, 4) -- fade per second: a 0.25 s to 6 s warning
+	end
+	return transparency / rate
 end
 
 function Logic.serverFull(result, message)
@@ -1479,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.30",
+	Version = "2.15.31",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6291,27 +6305,42 @@ function App:ViciousPosition(position, platform, root, monster)
 	return best
 end
 
--- Atlas keeps the disk's position unsafe briefly after the warning part disappears.
+-- A spike warning disk only hurts when its spike fires: the disk fades from clear to solid red and the spike comes
+-- out as it reaches solid and disappears (Logic.spikeFiresIn). Until 2.15.30 every disk was avoided from the moment it
+-- appeared (8 studs, and 2 s after it went), so the fight kept stepping away from harmless faint circles and lost
+-- time and Stingers (owner report). Now a disk is only a hazard from SPIKE_LEAD seconds before it fires (time to step
+-- off it) until SPIKE_AFTER seconds after, over its real radius (half its size) plus the character's width.
+local SPIKE_LEAD, SPIKE_AFTER, SPIKE_MARGIN = 0.8, 0.5, 2
 function App:ViciousSpikes()
 	local now = os.clock()
 	if now < (self.NextViciousSpikeScan or 0) then
 		return self.ViciousSpikeHazards
 	end
 	self.NextViciousSpikeScan = now + 0.05
-	local active = self.ViciousSpikePositions or {}
-	self.ViciousSpikePositions = active
+	local tracked = self.ViciousSpikePositions or {}
+	self.ViciousSpikePositions = tracked
 	local particles = workspace:FindFirstChild("Particles")
 	for _, part in ipairs(particles and particles:GetChildren() or {}) do
 		if part.Name == "WarningDisk" and part:IsA("BasePart") and math.abs(part.Size.X - 10) < 0.01 then
-			active[part] = { position = part.Position, radius = 8, expires = now + 2 }
+			local disk = tracked[part]
+			if not disk then
+				disk = { position = part.Position, radius = part.Size.X / 2 + SPIKE_MARGIN, first = part.Transparency, seen = now }
+				tracked[part] = disk
+			end
+			disk.firesAt = now + Logic.spikeFiresIn(part.Transparency, disk.first, disk.seen, now)
+			disk.expires = disk.firesAt + SPIKE_AFTER
 		end
 	end
 	local spikes = {}
-	for part, warning in pairs(active) do
-		if now < warning.expires then
-			spikes[#spikes + 1] = warning
-		else
-			active[part] = nil
+	for part, disk in pairs(tracked) do
+		if part.Parent == nil and not disk.gone then
+			disk.gone = true -- the spike fired now, whatever the estimate said
+			disk.expires = math.min(disk.expires, now + SPIKE_AFTER)
+		end
+		if now >= disk.expires then
+			tracked[part] = nil
+		elseif now >= disk.firesAt - SPIKE_LEAD or disk.gone then
+			spikes[#spikes + 1] = disk
 		end
 	end
 	self.ViciousSpikeHazards = spikes
