@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.31"
+getgenv()._bhMainRelease = "2.15.32"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.31",
+	Version = "2.15.32",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -7506,7 +7506,9 @@ end
 -- Windy platform method. The platform sits well above Windy and follows its height; the character
 -- walks around it, never straight over it (Windy rising into you deals damage).
 local WINDY_PLATFORM_HEIGHT = 18 -- platform top this far above Windy's body
-local WINDY_PLATFORM_SLACK = 6 -- move the platform once Windy's height drifts this far
+-- Move the platform once Windy's height drifts this far. Was 6: Windy bobs more than that while fighting, so the
+-- platform was rebuilt and the character re-flown onto it over and over (owner report, 2.15.31: "tweening all over").
+local WINDY_PLATFORM_SLACK = 14
 local WINDY_RING = 16 -- default standing distance from Windy, measured flat
 local WINDY_KEEP_OUT = 10 -- never step closer than this to Windy, measured flat
 local WINDY_REACH = 45 -- ignore tokens and targets farther than this from Windy
@@ -7514,6 +7516,10 @@ local WINDY_RETREAT_HEALTH = 0.4 -- below this share of health, back off and sto
 local WINDY_RECOVER_HEALTH = 0.7 -- resume chasing once health is back above this
 local WINDY_RETREAT_RING = 32 -- standing distance while healing
 local WINDY_TRAVEL_SPEED = 20 -- studs per second above which the wild bee counts as flying to a new field
+-- ...for at least this long. Windy dashes around its field while fighting, and a single quarter-second burst used to
+-- send the character flying toward whatever field lay ahead, then back (owner report, 2.15.31).
+local WINDY_TRAVEL_SECONDS = 0.75
+local WINDY_FIELD_MARGIN = 12 -- and only once it is this far outside the field it is fighting over
 -- Windy's Gusts and Tornadoes hit this far from their centre (Atlas uses the same radius).
 local WINDY_HAZARD_RADIUS = 22
 -- Seconds to collect each level's drops before flying back to the cloud.
@@ -7624,14 +7630,16 @@ function App:WindyDestination(bee)
 		return track.field, track.moving
 	end
 	local delta = Vector3.new(position.X - track.position.X, 0, position.Z - track.position.Z)
-	local moving = delta.Magnitude / (now - track.at) > WINDY_TRAVEL_SPEED
+	local fast = delta.Magnitude / (now - track.at) > WINDY_TRAVEL_SPEED
+	local since = fast and (track.fastSince or track.at) or nil
+	local moving = since ~= nil and now - since >= WINDY_TRAVEL_SECONDS
 	local field
 	if moving then
 		field = self:FieldAhead(position, delta.Unit)
 	else
 		field = self:Field(position, true)
 	end
-	self.WindyTrack = { bee = bee, at = now, position = position, field = field, moving = moving }
+	self.WindyTrack = { bee = bee, at = now, position = position, field = field, moving = moving, fastSince = since }
 	return field, moving
 end
 
@@ -7706,7 +7714,10 @@ function App:FightWindyPlatform(bee, field, generation)
 			end
 			local here = self:Field(center)
 			local heading, travelling = self:WindyDestination(monster)
-			if travelling and heading and heading ~= here then
+			local inside = field and field.CFrame:PointToObjectSpace(center)
+			local away = not inside or math.abs(inside.X) > field.Size.X / 2 + WINDY_FIELD_MARGIN
+				or math.abs(inside.Z) > field.Size.Z / 2 + WINDY_FIELD_MARGIN
+			if travelling and away and heading and heading ~= here and heading ~= field then
 				-- The bee is flying to another field: go straight there instead of trailing it.
 				if not self:FieldAllowed(heading) then
 					break
