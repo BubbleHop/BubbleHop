@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.34"
+getgenv()._bhMainRelease = "2.15.35"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.34",
+	Version = "2.15.35",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5249,6 +5249,74 @@ function App:CancelMovement()
 		humanoid:MoveTo(root.Position)
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
+end
+
+-- Scenery standing in a field (mushrooms, stumps, rocks...) blocks the straight walks of loot collection, and the
+-- character kept slamming into it (owner report). While walking in a field, its scenery stops colliding for this
+-- client only (the character passes through; nothing else changes), once per field per server; put back on unload.
+-- Never the ground: a part with flowers on top of it is floor, and only parts taller than a step (GHOST_MIN_HEIGHT
+-- above the field) and at most GHOST_MAX_WIDTH studs across count as scenery.
+local GHOST_MIN_HEIGHT, GHOST_MAX_WIDTH = 4.5, 40
+local GHOST_SKIP = { "Collectibles", "Particles", "Bees", "NPCBees", "Flowers", "FlowerZones", "Monsters", "Planters",
+	"Sprouts", "Gadgets", "Toys", "HivePlatforms", "Honeycombs" }
+function App:GhostFieldObstacles(field)
+	self.GhostedFields = self.GhostedFields or {}
+	if not field or self.GhostedFields[field] then
+		return 0
+	end
+	self.GhostedFields[field] = true
+	self.GhostedParts = self.GhostedParts or {}
+	local skip = {}
+	for _, name in ipairs(GHOST_SKIP) do
+		local folder = workspace:FindFirstChild(name)
+		if folder then
+			skip[#skip + 1] = folder
+		end
+	end
+	-- The map's ground and field walls (Map.Ground; a small tilted ground piece in Strawberry Field, checked live) are
+	-- never touched: only decorations, fences and props.
+	local map = workspace:FindFirstChild("Map")
+	local ground = map and map:FindFirstChild("Ground")
+	if ground then
+		skip[#skip + 1] = ground
+	end
+	for _, player in ipairs(Services.Players:GetPlayers()) do
+		if player.Character then
+			skip[#skip + 1] = player.Character
+		end
+	end
+	local around = OverlapParams.new()
+	around.FilterType = Enum.RaycastFilterType.Exclude
+	around.FilterDescendantsInstances = skip
+	local flowers = workspace:FindFirstChild("Flowers")
+	local onTop = OverlapParams.new()
+	onTop.FilterType = Enum.RaycastFilterType.Include
+	onTop.FilterDescendantsInstances = flowers and { flowers } or {}
+	local floor = field.Position.Y
+	local count = 0
+	local box = workspace:GetPartBoundsInBox(field.CFrame * CFrame.new(0, 7, 0), Vector3.new(field.Size.X, 12, field.Size.Z), around)
+	for _, part in ipairs(box) do
+		local size = part.Size
+		local top = part.Position.Y + size.Y / 2
+		if part.CanCollide and part.Anchored and self.GhostedParts[part] == nil and not part.Name:find("BubbleHop", 1, true)
+			and top >= floor + GHOST_MIN_HEIGHT and math.max(size.X, size.Z) <= GHOST_MAX_WIDTH
+			and #workspace:GetPartBoundsInBox(CFrame.new(part.Position.X, top + 1, part.Position.Z), Vector3.new(size.X, 3, size.Z), onTop) == 0
+		then
+			self.GhostedParts[part] = true
+			part.CanCollide = false
+			count += 1
+		end
+	end
+	return count
+end
+
+function App:RestoreFieldObstacles()
+	for part in pairs(self.GhostedParts or {}) do
+		pcall(function()
+			part.CanCollide = true
+		end)
+	end
+	self.GhostedParts, self.GhostedFields = {}, {}
 end
 
 -- Below the normal map (every field floor is at 0 or higher; the white-plane roof under it is at about -29) but above
@@ -10612,6 +10680,9 @@ function App:AtlasFarmStep(field, generation, options)
 		return false, false
 	end
 	local inField = field and not options.ignorefield
+	if inField then
+		pcall(self.GhostFieldObstacles, self, field)
+	end
 	if inField and not options.skipFieldApproach then
 		-- Atlas returns to the field before every step.
 		local _, _, current = self:Character()
@@ -14266,6 +14337,7 @@ function App:Unload(reason)
 		pcall(self.PartRemoved.Disconnect, self.PartRemoved)
 	end
 	pcall(self.CancelMovement, self)
+	pcall(self.RestoreFieldObstacles, self)
 	pcall(self.DestroyPlatform, self)
 	pcall(self.DestroyBossRamp, self)
 	pcall(self.RestorePerformance, self)
