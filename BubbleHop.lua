@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.26"
+getgenv()._bhMainRelease = "2.15.27"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1159,6 +1159,8 @@ local Defaults = {
 	},
 	refreshblessing = false,
 	blessingminutes = 5,
+	windshrine = false,
+	shrinevials = 10,
 	fastrare = false,
 	raretween = {
 		["Gold Egg"] = true,
@@ -1252,6 +1254,7 @@ local PerformanceOptions = {
 
 local Ranges = {
 	blessingminutes = { 1, 59 },
+	shrinevials = { 1, 50 },
 	tween = { 6, _G.unlocktween and 40 or 12 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
@@ -1468,7 +1471,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.26",
+	Version = "2.15.27",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4125,6 +4128,16 @@ function App:OwnsClient()
 	return self.Alive and Environment.BubbleHop == self and game.JobId == self.Job
 end
 
+-- Auto-execute and the reload after a hop can both start the script in one server. The later copy unloads the
+-- earlier one, but an earlier copy still waiting for the game used to carry on and build a second, dead window
+-- (user report: "it loads 2 times"). Startup calls this after every wait and stops quietly once replaced.
+function App:CheckReplaced()
+	if not self.Alive or Environment.BubbleHop ~= self then
+		self.Replaced = true
+		error("replaced by a newer copy", 0)
+	end
+end
+
 function App:IsRunning(generation)
 	return self:OwnsClient() and self.Running and self.Generation == generation
 end
@@ -4675,7 +4688,7 @@ function Logic.accountPreset(name, currentPlanters)
 		mondo = true, killkb = true, killtb = true, killcrab = true, babylove = true,
 		farmbasic = true, farmrare = true, farmmoon = true, farmepic = true, farmlegendary = true,
 		farmsupreme = true, farmgummy = true, farmfestive = true,
-		refreshblessing = false, blessingminutes = 5,
+		refreshblessing = false, blessingminutes = 5, windshrine = false, shrinevials = 10,
 		planters = true,
 		dangermobs = { "Coconut Crab" },
 		raretween = table.clone(Defaults.raretween),
@@ -5668,7 +5681,11 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 	align.Parent = root
 	local orientation = Instance.new("AlignOrientation")
 	orientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
-	orientation.Attachment0, orientation.CFrame = attachment, root.CFrame.Rotation
+	-- Face the way we fly (level). It used to keep the start rotation, so a flight back the way we came was flown
+	-- backwards the whole way (user report, Windy chases).
+	local heading = Vector3.new(position.X - root.Position.X, 0, position.Z - root.Position.Z)
+	local facing = heading.Magnitude > 1 and CFrame.lookAt(Vector3.zero, heading.Unit) or root.CFrame.Rotation
+	orientation.Attachment0, orientation.CFrame = attachment, facing
 	orientation.MaxTorque, orientation.Responsiveness, orientation.RigidityEnabled = math.huge, 20, true
 	orientation.Parent = root
 	self.MovementObjects = { align, orientation, attachment }
@@ -9987,6 +10004,55 @@ function App:ManagePlanters(generation, interrupt)
 	return self:PlantPlanters(generation, interrupt)
 end
 
+
+-- Wind Shrine (user request; Atlas's Auto Wind Shrine): once the account holds `shrinevials` Cloud Vials and the
+-- shrine's one-hour cooldown (the game's SystemTimes.WindShrine) is over, walk to the shrine, donate them, and pick up
+-- what it drops. Off by default. Returns false only when stopped.
+local WIND_SHRINE_COOLDOWN = 3600
+function App:DonateWindShrine(generation, interrupt)
+	if not self.Config.windshrine or os.time() < (self.Stats.nextShrine or 0) then
+		return true
+	end
+	local cache = self:Cache()
+	local last = type(cache.SystemTimes) == "table" and tonumber(cache.SystemTimes.WindShrine)
+	if last and os.time() - last < WIND_SHRINE_COOLDOWN then
+		self.Stats.nextShrine = last + WIND_SHRINE_COOLDOWN
+		return true
+	end
+	local amount = Logic.number(self.Config.shrinevials, 10, 1)
+	local have = tonumber(self:Inventory(true).CloudVial) or 0
+	if have < amount then
+		self.Stats.nextShrine = os.time() + 60
+		return true
+	end
+	local npcs = workspace:FindFirstChild("NPCs")
+	local shrine = npcs and npcs:FindFirstChild("Wind Shrine")
+	local platform = shrine and shrine:FindFirstChild("Platform")
+	if not platform then
+		self.Stats.nextShrine = os.time() + 600
+		return true
+	end
+	self:SetStatus(("Donating %d Cloud Vials to the Wind Shrine"):format(amount))
+	if not self:MoveTo(platform.Position + Vector3.new(0, 3, 0), generation, false, nil, interrupt) then
+		return self:IsRunning(generation)
+	end
+	self.Stats.nextShrine = os.time() + WIND_SHRINE_COOLDOWN
+	local ok, problem = self:Remote("WindShrineDonation", "CloudVial", amount)
+	if not ok then
+		self:Log("Wind Shrine donation failed: " .. tostring(problem))
+		return true
+	end
+	task.wait(0.5)
+	self:Remote("WindShrineTrigger")
+	self:Log(("Donated %d Cloud Vials to the Wind Shrine"):format(amount))
+	task.wait(0.5)
+	local character = select(1, self:Character())
+	if character then
+		self:SetStatus("Collecting Wind Shrine drops")
+		self:AtlasLoot(nil, 8, generation, character, { origin = platform.Position, range = 50, interrupt = interrupt })
+	end
+	return self:IsRunning(generation)
+end
 local Bosses = {
 	{
 		key = "kb",
@@ -10501,7 +10567,9 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 	options.loot, options.character = true, character
 	local started, collected = os.clock(), self.Stats.s.tokens
 	local minimum, finish, busy = options.minSeconds or math.min(seconds, 5), started + seconds + 15, started
-	-- R8: with a report waiting, the window closes the moment no wanted drop is left, so the hop starts at once.
+	-- R8: with a report waiting, the window closes once its minimum is over and no wanted drop is left (0.5 s idle
+	-- instead of 2.5 s). Never before the minimum: sprout drops keep flying out for seconds after the break, and
+	-- closing at 1 s (2.15.24 and 2.15.25) hopped away from every sprout with its loot still coming (user reports).
 	local reportCheckAt, reportWaiting = 0, false
 	while self:BossAlive(character, generation) do
 		local moved, pending = self:AtlasFarmStep(field, generation, options)
@@ -10514,7 +10582,7 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 			reportWaiting = self.Config ~= nil and self.Config.room ~= "" and Backend ~= nil and Backend:NextEvent() ~= nil
 		end
 		local elapsed = now - started
-		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5) or (reportWaiting and elapsed >= 1)) then
+		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5) or (reportWaiting and elapsed >= minimum and now - busy >= 0.5)) then
 			self:CancelMovement()
 			return self.Stats.s.tokens - collected, true
 		end
@@ -12712,6 +12780,9 @@ function UI:BuildUtilityPage()
 	local blessing = self:Card(page, "Balloon Blessing")
 	self:Toggle(blessing, "Refresh Balloon Blessing", "refreshblessing")
 	self:Slider(blessing, "Refresh below", "blessingminutes", "", 1, 59, 1, " min")
+	local shrine = self:Card(page, "Wind Shrine")
+	self:Toggle(shrine, "Donate Cloud Vials to the Wind Shrine", "windshrine")
+	self:Slider(shrine, "Donate at", "shrinevials", "", 1, 50, 1, " vials")
 	local performance = self:Card(page, "Performance")
 	for _, option in ipairs(PerformanceOptions) do
 		self:Toggle(performance, option[2], option[1])
@@ -13263,6 +13334,9 @@ function App:RunMaintenance(generation, mayYield)
 	local interrupt = mayYield and function()
 		return self.Config.room ~= "" and Backend:NextEvent() ~= nil
 	end or nil
+	if not self:DonateWindShrine(generation, interrupt) then
+		return false
+	end
 	self.ActiveTask = "planters"
 	local planterDone = self:ManagePlanters(generation, interrupt)
 	self.ActiveTask = nil
@@ -14145,6 +14219,36 @@ function App:ApplyWalkSpeed(humanoid)
 	end
 end
 
+-- The game showed a disconnect (error 277 and others). Hop as before; and since a hop from a disconnected client
+-- often never arrives (user report: "main goes offline 277, rejoins sometimes"), also rejoin the game directly every
+-- REJOIN_RETRY seconds until this client is gone. The reload after the teleport resumes the run.
+local REJOIN_RETRY = 30
+function App:Disconnected(message)
+	if self.Rejoining then
+		return
+	end
+	self.Rejoining = true
+	self:Log("Disconnected (" .. tostring(message):sub(1, 80) .. "); rejoining")
+	if not self.Hopping then
+		task.spawn(function()
+			self:Hop(self.Generation, nil, true)
+		end)
+	end
+	task.spawn(function()
+		while true do
+			task.wait(REJOIN_RETRY)
+			if not self.Alive or game.JobId ~= self.Job then
+				return
+			end
+			if QueueTeleport and Environment.queue ~= false then
+				pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+			end
+			self:Log("Still disconnected; rejoining the game")
+			pcall(Services.TeleportService.Teleport, Services.TeleportService, PLACE_ID, Player)
+		end
+	end)
+end
+
 -- Background loops: the sprout collector, UI and save, room polls, heartbeat, dashboard polls.
 function App:StartWorkers()
 	table.insert(
@@ -14262,16 +14366,8 @@ function App:Maintenance()
 	end)
 	pcall(function()
 		self:Connect(Services.GuiService.ErrorMessageChanged, function(message)
-			if
-				self.Running
-				and message
-				and message ~= ""
-				and not self.Hopping
-				and not Logic.serverFull(nil, message)
-			then
-				task.spawn(function()
-					self:Hop(self.Generation, nil, true)
-				end)
+			if self.Running and message and message ~= "" and not Logic.serverFull(nil, message) then
+				self:Disconnected(message)
 			end
 		end)
 	end)
@@ -14321,11 +14417,13 @@ local loaded, loadError = xpcall(function()
 	App.StartupReady = false
 	App.StartupStage = "settings"
 	App:Load()
+	App:CheckReplaced()
 	App.ResumeTimestamp = resumeBeforeReplacement
 	App.StartupStage = "game data"
 	if not App:WaitGameStarted() then
 		App:Log("The game did not finish loading in 2 minutes; starting anyway")
 	end
+	App:CheckReplaced()
 	local cacheModule = Storage:WaitForChild("ClientStatCache", 30)
 	assert(cacheModule, "ClientStatCache is unavailable")
 	App.StatCache = require(cacheModule)
@@ -14345,14 +14443,17 @@ local loaded, loadError = xpcall(function()
 	App.StartupStage = "reload loader"
 	App.BootReady = App:EnsureBoot()
 	App.StartupStage = "interface"
+	App:CheckReplaced()
 	UI:Build()
 	App.StartupStage = "maintenance"
+	App:CheckReplaced()
 	App:Maintenance()
 	App.StartupStage = "performance"
 	local performanceOK, performanceError = pcall(App.ApplyPerformance, App)
 	if not performanceOK then
 		App:Log("Performance settings skipped: " .. tostring(performanceError))
 	end
+	App:CheckReplaced()
 	App.StartupReady = true
 	App.StartupStage = "ready"
 	Environment._bhStartupError = nil
@@ -14360,7 +14461,12 @@ local loaded, loadError = xpcall(function()
 	App:ResumeSavedRun(App.ResumeTimestamp)
 end, debug.traceback)
 
-if not loaded then
+if not loaded and App.Replaced then
+	-- A newer copy took over during startup: nothing to report, and nothing of ours is left to clean up but a window.
+	if App.UI and App.UI.Gui then
+		pcall(App.UI.Gui.Destroy, App.UI.Gui)
+	end
+elseif not loaded then
 	if App.StartupStage == "interface" and App.UIStage then
 		App.StartupStage ..= " (" .. App.UIStage .. ")"
 	end
