@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.35"
+getgenv()._bhMainRelease = "2.15.36"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.35",
+	Version = "2.15.36",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5254,9 +5254,12 @@ end
 -- Scenery standing in a field (mushrooms, stumps, rocks...) blocks the straight walks of loot collection, and the
 -- character kept slamming into it (owner report). While walking in a field, its scenery stops colliding for this
 -- client only (the character passes through; nothing else changes), once per field per server; put back on unload.
--- Never the ground: a part with flowers on top of it is floor, and only parts taller than a step (GHOST_MIN_HEIGHT
--- above the field) and at most GHOST_MAX_WIDTH studs across count as scenery.
-local GHOST_MIN_HEIGHT, GHOST_MAX_WIDTH = 4.5, 40
+-- Never the ground: a part with flowers on top of it is floor, and only parts reaching GHOST_MIN_HEIGHT above the
+-- field and at most GHOST_MAX_WIDTH studs across count as scenery. Every field surveyed live (2.15.36): low fence rails
+-- and flower decorations 1 to 4 studs high also tripped the walk, and one mushroom part is 41 studs across. What stays
+-- solid: Map.Ground (ground, field walls, Rose's clubhouse), the 15 Bee Gate, Pineapple's giant stump (Stump Field is
+-- on it), Mountain Top's 30 Bee Zone, map boundaries and invisible edge walls, and loose parts (a wandering cub).
+local GHOST_MIN_HEIGHT, GHOST_MAX_WIDTH = 1, 45
 local GHOST_SKIP = { "Collectibles", "Particles", "Bees", "NPCBees", "Flowers", "FlowerZones", "Monsters", "Planters",
 	"Sprouts", "Gadgets", "Toys", "HivePlatforms", "Honeycombs" }
 function App:GhostFieldObstacles(field)
@@ -5295,11 +5298,16 @@ function App:GhostFieldObstacles(field)
 	local floor = field.Position.Y
 	local count = 0
 	local box = workspace:GetPartBoundsInBox(field.CFrame * CFrame.new(0, 7, 0), Vector3.new(field.Size.X, 12, field.Size.Z), around)
+	-- The game's own field decorations (workspace.FieldDecos) count whatever their size: a bamboo clump is one part
+	-- 74 studs across, and Cactus Field's cacti are welded, not anchored (owner report after 2.15.35, checked live).
+	local decos = workspace:FindFirstChild("FieldDecos")
 	for _, part in ipairs(box) do
 		local size = part.Size
 		local top = part.Position.Y + size.Y / 2
-		if part.CanCollide and part.Anchored and self.GhostedParts[part] == nil and not part.Name:find("BubbleHop", 1, true)
-			and top >= floor + GHOST_MIN_HEIGHT and math.max(size.X, size.Z) <= GHOST_MAX_WIDTH
+		local decoration = decos ~= nil and part:IsDescendantOf(decos)
+		if part.CanCollide and (part.Anchored or part:IsGrounded()) and self.GhostedParts[part] == nil
+			and not part.Name:find("BubbleHop", 1, true)
+			and top >= floor + GHOST_MIN_HEIGHT and (decoration or math.max(size.X, size.Z) <= GHOST_MAX_WIDTH)
 			and #workspace:GetPartBoundsInBox(CFrame.new(part.Position.X, top + 1, part.Position.Z), Vector3.new(size.X, 3, size.Z), onTop) == 0
 		then
 			self.GhostedParts[part] = true
