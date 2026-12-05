@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.27"
+getgenv()._bhMainRelease = "2.15.28"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -196,6 +196,13 @@ function Logic.serverAllowed(server, job, maxPlayers, seen, now, seenSeconds)
 		and type(server.maxPlayers) == "number"
 		and server.playing < math.min(maxPlayers, server.maxPlayers)
 		and now - (tonumber(seen[server.id]) or 0) >= seenSeconds
+end
+
+-- The last session's breadcrumb (App:Save) says it was running in another server and never hopped, rejoined or
+-- stopped, within the last 15 minutes: the game crashed, was kicked or was closed.
+function Logic.unexpectedEnd(previous, job, now)
+	return type(previous) == "table" and previous.running == true and previous.job ~= job
+		and type(previous.at) == "number" and now - previous.at >= 0 and now - previous.at <= 900
 end
 
 function Logic.serverFull(result, message)
@@ -1188,6 +1195,7 @@ local Defaults = {
 	relay = "https://relay.bubblevichop.party",
 	dashboardurl = "https://dashboard.bubblevichop.party",
 	autoresume = true,
+	memoryhop = true,
 	preferlow = true,
 	maxplayers = 6,
 	seenmins = 30,
@@ -1254,7 +1262,7 @@ local PerformanceOptions = {
 
 local Ranges = {
 	blessingminutes = { 1, 59 },
-	shrinevials = { 1, 50 },
+	shrinevials = { 1, 10 },
 	tween = { 6, _G.unlocktween and 40 or 12 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
@@ -1471,7 +1479,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.27",
+	Version = "2.15.28",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4375,6 +4383,14 @@ function App:Save()
 	end
 	self.ActiveClock = now
 	self.Stats.last, self.Stats.on, self.Stats.cfg = os.time(), self.Running, self.Config
+	if not self.Hopping and not self.Rejoining then
+		-- Crash breadcrumb: the next start in another server reads it (App:CheckLastSession). Hops clear it.
+		self.Stats.alive = {
+			at = os.time(), job = self.Job, running = self.Running == true, v = self.Version,
+			task = self.TaskKind or self.ActiveTask, status = tostring(self.Status or ""):sub(1, 60),
+			mem = self.MemoryMb and math.floor(self.MemoryMb) or nil,
+		}
+	end
 	self.LastSave = now
 	local saved = self:Write(self.Prefix .. ".json", self.Stats)
 	self.ConfigSaved, self.ConfigDirty = saved, not saved
@@ -4688,7 +4704,7 @@ function Logic.accountPreset(name, currentPlanters)
 		mondo = true, killkb = true, killtb = true, killcrab = true, babylove = true,
 		farmbasic = true, farmrare = true, farmmoon = true, farmepic = true, farmlegendary = true,
 		farmsupreme = true, farmgummy = true, farmfestive = true,
-		refreshblessing = false, blessingminutes = 5, windshrine = false, shrinevials = 10,
+		refreshblessing = false, blessingminutes = 5, windshrine = false, shrinevials = 10, memoryhop = true,
 		planters = true,
 		dangermobs = { "Coconut Crab" },
 		raretween = table.clone(Defaults.raretween),
@@ -5043,6 +5059,12 @@ function App:Remote(name, ...)
 	end)
 end
 
+-- A move direction that is never NaN (the unit of a zero vector is NaN, and a NaN move can throw the character
+-- out of the world).
+local function direction(vector)
+	return vector.Magnitude > 1e-3 and vector.Unit or Vector3.zero
+end
+
 function App:Character()
 	local character = Player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -5271,7 +5293,7 @@ function App:UseToy(name, alive, frame)
 		if not alive() or os.clock() - started > 6 then
 			return false
 		end
-		humanoid:Move(Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z).Unit, false)
+		humanoid:Move(direction(Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)), false)
 		local elapsed = frame:Wait()
 		if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
 			stalled += tonumber(elapsed) or 1 / 60
@@ -5382,7 +5404,7 @@ function App:AtlasWalkStep(move, route, index, point, mark)
 			humanoid:Move(Vector3.zero, false)
 			return nil
 		end
-		humanoid:Move(offset.Unit, false)
+		humanoid:Move(direction(offset), false)
 		local elapsed = frame:Wait()
 		if os.clock() - started > 0.25 and (root.Position - previous).Magnitude < 0.1 then
 			stalled += tonumber(elapsed) or 1 / 60
@@ -5443,7 +5465,7 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 			if jumpWhenOff and math.abs(root.Position.Y - point.Y) > 2 then
 				humanoid.Jump = true
 			end
-			humanoid:Move(offset.Unit, false)
+			humanoid:Move(direction(offset), false)
 			frame:Wait()
 		end
 		return alive()
@@ -5534,7 +5556,7 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 					break
 				end
 				humanoid.Jump = true
-				humanoid:Move(flat(landing).Unit, false)
+				humanoid:Move(direction(flat(landing)), false)
 				frame:Wait()
 			end
 			if not alive() then
@@ -5755,15 +5777,15 @@ function App:WalkBossPoint(position, generation, radius, character, interrupt, c
 			arrived = true
 			break
 		end
-		local direction = delta.Unit
+		local step = delta.Unit
 		if token then
 			-- Limit the final step to the remaining distance at low frame rates.
 			local stride = humanoid.WalkSpeed * frame * 2
 			if stride > distance then
-				direction = Vector3.new(delta.X / stride, 0, delta.Z / stride)
+				step = Vector3.new(delta.X / stride, 0, delta.Z / stride)
 			end
 		end
-		humanoid:Move(direction, false)
+		humanoid:Move(step, false)
 		local elapsed = Services.RunService.PreRender:Wait()
 		frame = math.clamp(tonumber(elapsed) or 1 / 60, 1 / 60, 0.15)
 		if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
@@ -9294,6 +9316,7 @@ function App:Hop(generation, destination, manual, hiveUnavailable)
 		-- Leaving before the reported target was fought: it was not found here.
 		self:NoteTake("gone")
 	end
+	self.Stats.alive = nil -- leaving on purpose: not a crash
 	self:Save()
 	if QueueTeleport and Environment.queue ~= false then
 		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
@@ -10005,9 +10028,9 @@ function App:ManagePlanters(generation, interrupt)
 end
 
 
--- Wind Shrine (user request; Atlas's Auto Wind Shrine): once the account holds `shrinevials` Cloud Vials and the
--- shrine's one-hour cooldown (the game's SystemTimes.WindShrine) is over, walk to the shrine, donate them, and pick up
--- what it drops. Off by default. Returns false only when stopped.
+-- Wind Shrine (user request; Atlas's Auto Wind Shrine): once the account holds `shrinevials` (1 to 10) Cloud Vials and
+-- the shrine's one-hour cooldown (the game's SystemTimes.WindShrine) is over, walk to the shrine, donate every Cloud
+-- Vial it holds, and pick up what it drops. Off by default. Returns false only when stopped.
 local WIND_SHRINE_COOLDOWN = 3600
 function App:DonateWindShrine(generation, interrupt)
 	if not self.Config.windshrine or os.time() < (self.Stats.nextShrine or 0) then
@@ -10019,9 +10042,9 @@ function App:DonateWindShrine(generation, interrupt)
 		self.Stats.nextShrine = last + WIND_SHRINE_COOLDOWN
 		return true
 	end
-	local amount = Logic.number(self.Config.shrinevials, 10, 1)
-	local have = tonumber(self:Inventory(true).CloudVial) or 0
-	if have < amount then
+	local have = math.floor(tonumber(self:Inventory(true).CloudVial) or 0)
+	local amount = have
+	if have < Logic.number(self.Config.shrinevials, 10, 1, 10) then
 		self.Stats.nextShrine = os.time() + 60
 		return true
 	end
@@ -12651,6 +12674,7 @@ function UI:BuildMainPage()
 	self:Toggle(servers, "No Backend", "nobackend")
 	self:Text(servers, "(Hops faster, servers may already be looted, no dashboard)", T.Muted)
 	self:Toggle(servers, "Resume after hop", "autoresume")
+	self:Toggle(servers, "Rejoin when memory runs high", "memoryhop")
 	self:Toggle(servers, "Prefer emptier servers", "preferlow")
 	self:NumberBox(servers, "Max in server", "maxplayers")
 	self:BuildSummary(servers)
@@ -12673,6 +12697,7 @@ function UI:BuildLevelPage(key, title, heading, group, levels)
 	end
 	self:Stepper(card, "Min level", levels .. "min", 1, key == "vicious" and 12 or 25)
 	self:Stepper(card, "Max level", levels .. "max", 1, key == "vicious" and 12 or 25)
+	return card
 end
 
 function UI:BuildSproutsPage()
@@ -12780,9 +12805,6 @@ function UI:BuildUtilityPage()
 	local blessing = self:Card(page, "Balloon Blessing")
 	self:Toggle(blessing, "Refresh Balloon Blessing", "refreshblessing")
 	self:Slider(blessing, "Refresh below", "blessingminutes", "", 1, 59, 1, " min")
-	local shrine = self:Card(page, "Wind Shrine")
-	self:Toggle(shrine, "Donate Cloud Vials to the Wind Shrine", "windshrine")
-	self:Slider(shrine, "Donate at", "shrinevials", "", 1, 50, 1, " vials")
 	local performance = self:Card(page, "Performance")
 	for _, option in ipairs(PerformanceOptions) do
 		self:Toggle(performance, option[2], option[1])
@@ -13156,7 +13178,9 @@ function UI:Build()
 	self:BuildMainPage()
 	self:BuildLevelPage("vicious", "Vicious", "Vicious Bee", "FARMING", "vic")
 	self:BuildSproutsPage()
-	self:BuildLevelPage("windy", "Windy", "Windy Bee", nil, "windy")
+	local windy = self:BuildLevelPage("windy", "Windy", "Windy Bee", nil, "windy")
+	self:Toggle(windy, "Donate Cloud Vials to the Wind Shrine", "windshrine")
+	self:Slider(windy, "Donate at", "shrinevials", "", 1, 10, 1, " vials")
 	self:BuildBossesPage()
 	self:BuildPlantersPage()
 	self:BuildUtilityPage()
@@ -13615,6 +13639,7 @@ function App:SchedulerState(ran)
 		self.NextPerformancePrune = os.clock() + 60
 		pcall(self.PrunePerformance, self)
 		pcall(self.PruneObjectMaps, self)
+		pcall(self.CheckMemory, self)
 	end
 	local target = not self.Hopping and self:FindTarget() or nil
 	local event = not target and self.Config.room ~= "" and Backend:NextEvent() or nil
@@ -13676,6 +13701,10 @@ function App:RunPicked(kind, state, generation, ran)
 			self:FightTarget(state.targetInfo, generation)
 		elseif kind == "report" then
 			self:TakeReport(state.eventInfo, generation)
+		elseif self.MemoryHigh and not self.Hopping then
+			self:CheckTakeGone()
+			self:SetStatus("Memory is high; rejoining a fresh server")
+			self.MemoryHigh = self:Hop(generation, nil, true) ~= true and self.MemoryHigh or nil
 		else
 			self:CheckTakeGone()
 			self:WaitOrHopAlone(generation)
@@ -14228,6 +14257,8 @@ function App:Disconnected(message)
 		return
 	end
 	self.Rejoining = true
+	self.Stats.alive = nil -- a known disconnect, not a crash
+	pcall(self.Save, self)
 	self:Log("Disconnected (" .. tostring(message):sub(1, 80) .. "); rejoining")
 	if not self.Hopping then
 		task.spawn(function()
@@ -14247,6 +14278,50 @@ function App:Disconnected(message)
 			pcall(Services.TeleportService.Teleport, Services.TeleportService, PLACE_ID, Player)
 		end
 	end)
+end
+
+-- Memory guard (user reports: crashes on phones and cloud phones, mostly out of memory). Memory is read once a minute;
+-- the lowest reading after the first MEMORY_SETTLE seconds in a server is its base. Once memory has grown
+-- MEMORY_GROWTH MB above the base, the next idle moment rejoins a fresh server (App:RunPicked), which frees it.
+local MEMORY_SETTLE, MEMORY_GROWTH = 120, 800
+function App:MemoryUsage()
+	local ok, value = pcall(function()
+		return game:GetService("Stats"):GetTotalMemoryUsageMb()
+	end)
+	return ok and tonumber(value) or nil
+end
+
+function App:CheckMemory()
+	local mb = self:MemoryUsage()
+	if not mb then
+		return
+	end
+	self.MemoryMb = mb
+	self.MemoryStarted = self.MemoryStarted or os.clock()
+	if os.clock() - self.MemoryStarted < MEMORY_SETTLE then
+		return
+	end
+	self.MemoryBase = math.min(self.MemoryBase or mb, mb)
+	local high = self.Config.memoryhop ~= false and mb - self.MemoryBase >= MEMORY_GROWTH
+	if high and not self.MemoryHigh then
+		self:Log(("Memory %d MB (%d MB above this server's start); rejoining when idle"):format(mb, mb - self.MemoryBase))
+	end
+	self.MemoryHigh = high
+end
+
+-- Says when the last session in another server ended without a hop, rejoin or stop (a crash, kick or close), and
+-- what it was doing, so crash reports come with the task and memory at the time.
+function App:CheckLastSession()
+	local previous = self.Stats.alive
+	self.Stats.alive = nil
+	if not Logic.unexpectedEnd(previous, self.Job, os.time()) then
+		return false
+	end
+	local what = previous.task and tostring(previous.task) or (previous.status ~= "" and tostring(previous.status)) or "unknown"
+	self:Log(("Last session ended unexpectedly (crash, kick or closed) at %s while: %s%s"):format(
+		os.date("%H:%M", previous.at), what, previous.mem and (", memory " .. previous.mem .. " MB") or ""))
+	self.Stats.crashes = Logic.number(self.Stats.crashes, 0, 0) + 1
+	return true
 end
 
 -- Background loops: the sprout collector, UI and save, room polls, heartbeat, dashboard polls.
@@ -14364,6 +14439,17 @@ function App:Maintenance()
 			self:Log("Teleport failed " .. tostring(message))
 		end
 	end)
+	-- The connection's replicator goes away when the client loses the server, even when no error message shows.
+	pcall(function()
+		local network = game:FindService("NetworkClient")
+		if network then
+			self:Connect(network.ChildRemoved, function()
+				if self.Running and not self.Hopping and not self.TeleportInProgress then
+					self:Disconnected("connection lost")
+				end
+			end)
+		end
+	end)
 	pcall(function()
 		self:Connect(Services.GuiService.ErrorMessageChanged, function(message)
 			if self.Running and message and message ~= "" and not Logic.serverFull(nil, message) then
@@ -14418,6 +14504,7 @@ local loaded, loadError = xpcall(function()
 	App.StartupStage = "settings"
 	App:Load()
 	App:CheckReplaced()
+	pcall(App.CheckLastSession, App)
 	App.ResumeTimestamp = resumeBeforeReplacement
 	App.StartupStage = "game data"
 	if not App:WaitGameStarted() then
