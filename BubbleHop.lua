@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.36"
+getgenv()._bhMainRelease = "2.15.37"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.36",
+	Version = "2.15.37",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4994,9 +4994,36 @@ end
 -- the game's own client has, and the game then never finishes loading (user report, mobile). After GAME_START_WAIT
 -- startup goes on anyway, and WaitGameData's rejoin handles a join that never loads.
 local GAME_START_WAIT = 120
+-- 2.15.37: loaded and spawned is still too early. Bee Swarm's ClientSessionManager.Init preloads assets and only then
+-- requires its Listeners (ItemListener and others). A game module the script required first (ClientStatCache, planters)
+-- is then refused to the game ("Cannot require a non-RobloxScript module from a RobloxScript", seen live in 2.15.36),
+-- Init stops there and the game never handles loot pop-ups, monster events or token collection, and never closes its
+-- loading screen. So the script waits until the game's own item listener is connected. Without getconnections it
+-- waits for the game to close its loading screen itself instead.
+local function gameListenersReady()
+	if type(getconnections) ~= "function" then
+		return nil
+	end
+	local ok, ready = pcall(function()
+		local events = game:GetService("ReplicatedStorage"):FindFirstChild("Events")
+		local remote = events and events:FindFirstChild("ServerItemPackEvent")
+		return remote ~= nil and #getconnections(remote.OnClientEvent) > 0
+	end)
+	if ok then
+		return ready
+	end
+	return nil
+end
+function App:GameClientReady()
+	local listeners = gameListenersReady()
+	if listeners ~= nil then
+		return listeners
+	end
+	return not (self.LoadingScreenUp and self:LoadingScreenUp())
+end
 function App:WaitGameStarted(wait)
 	local started = os.clock()
-	while not (gameLoaded() and Player.Character) do
+	while not (gameLoaded() and Player.Character and self:GameClientReady()) do
 		if os.clock() - started >= GAME_START_WAIT then
 			return false
 		end
@@ -8101,6 +8128,25 @@ function App:BossFieldPoints(field)
 	return points
 end
 
+-- Mondo Chick (MonsterTypes: AttackRadius 16, TargetingDistance 20, lunges, AggroDist 60). A live trace of 2.15.36
+-- took a 33 HP hit at 20 studs while it walked at the player, who stood still at the old 24-stud ring. Fighting now
+-- keeps out of 26 studs (36 while healing), holds about 32, and works anything within 50 of it.
+local MONDO_RADIUS, MONDO_RETREAT_RADIUS, MONDO_ENGAGE, MONDO_LEAD, MONDO_RING = 26, 36, 50, 0.6, 6
+
+-- Knocked off Mountain Top (a lunge throws the player), the field is out of walking reach in a straight line: the
+-- old fight loop ran at the cliff from the 10 Bee Zone (owner report). True when the player is above or below the
+-- field by 12+ studs or more than `margin` studs outside it.
+function App:OffField(field, position, margin)
+	if not field or not position then
+		return false
+	end
+	local point = field.CFrame:PointToObjectSpace(position)
+	margin = margin or 3
+	return math.abs(position.Y - field.Position.Y) >= 12
+		or math.abs(point.X) > field.Size.X / 2 + margin
+		or math.abs(point.Z) > field.Size.Z / 2 + margin
+end
+
 function App:MondoPathClear(monster, from, to, radius, escaping)
 	local center = self:Position(monster)
 	if not center then
@@ -8108,7 +8154,9 @@ function App:MondoPathClear(monster, from, to, radius, escaping)
 	end
 	local body = monster:FindFirstChild("HumanoidRootPart")
 	local velocity = body and body.AssemblyLinearVelocity or Vector3.zero
-	local ahead = center + Vector3.new(velocity.X, 0, velocity.Z) * 0.35
+	-- 2.15.37: Mondo walks at about 19 studs/s and hit at 20 studs from its middle while walking (live trace), so its
+	-- position 0.6 s ahead counts as well as where it is now.
+	local ahead = center + Vector3.new(velocity.X, 0, velocity.Z) * MONDO_LEAD
 	local function clear(position)
 		local safe, clearance = Logic.bossPathClear(from, to, position, radius)
 		if safe or not escaping then
@@ -8127,7 +8175,7 @@ function App:MondoFightPoint(field, from, center, hazards, radius, pathClear)
 	local best, bestDistance
 	for i = 0, 15 do
 		local angle = i * math.pi / 8
-		local distanceFromMondo = radius + 6
+		local distanceFromMondo = radius + MONDO_RING
 		local x = localCenter.X + math.cos(angle) * distanceFromMondo
 		local z = localCenter.Z + math.sin(angle) * distanceFromMondo
 		if math.abs(x) <= size.X / 2 - 2 and math.abs(z) <= size.Z / 2 - 2 then
@@ -8175,6 +8223,7 @@ function App:BossFieldStep(field, generation, options)
 		then
 			local point = self:MondoFightPoint(field, root.Position, center, hazards, radius, pathClear)
 			if point then
+				-- Continuous: no stop between steps, so the fight moves smoothly instead of start-stop.
 				self:WalkBossPoint(point, generation, 2, character, function()
 					local current = self:Position(options.monster)
 					if ended() or not current then
@@ -8183,7 +8232,20 @@ function App:BossFieldStep(field, generation, options)
 					return (not options.retreat and options.hit and options.hit())
 						or (not options.retreat and flatDistance(point, current) > engage)
 						or not pathClear(root.Position, point, true)
-				end)
+				end, true)
+			elseif distance < radius then
+				-- No ring point fits (Mondo against an edge): run for the field corner or edge farthest from it.
+				local far, farthest
+				for _, spot in ipairs(self:BossFieldPoints(field)) do
+					local away = flatDistance(spot, center)
+					if not farthest or away > farthest then
+						far, farthest = spot, away
+					end
+				end
+				self:WalkBossPoint(far, generation, 3, character, function()
+					local current = self:Position(options.monster)
+					return ended() or not current or flatDistance(root.Position, current) >= radius
+				end, true)
 			else
 				self:CancelMovement()
 			end
@@ -8276,6 +8338,30 @@ function App:BossFieldStep(field, generation, options)
 	return false
 end
 
+-- Back onto the field at a spot clear of Mondo: the fight ring point nearest the player, else the field corner or
+-- edge farthest from Mondo (from below the cliff no ring point has a clear straight path). MoveTo finds a walking
+-- route or flies.
+function App:ReturnToMondoField(monster, field, generation, radius, pathClear, ended)
+	local _, _, root = self:Character()
+	local center = self:Position(monster)
+	if not root or not center then
+		return false
+	end
+	self:SetStatus("Returning to Mondo Chick's field")
+	local entry = not self:OffField(field, root.Position, 6)
+		and self:MondoFightPoint(field, root.Position, center, self:Hazards(nil, monster), radius, pathClear)
+	if not entry then
+		local best
+		for _, point in ipairs(self:BossFieldPoints(field)) do
+			local distance = Vector3.new(point.X - center.X, 0, point.Z - center.Z).Magnitude
+			if not best or distance > best then
+				entry, best = point, distance
+			end
+		end
+	end
+	return entry ~= nil and self:MoveTo(entry, generation, nil, nil, ended)
+end
+
 function App:FightMondo(monster, field, generation)
 	local character = select(1, self:Character())
 	if not character then
@@ -8291,7 +8377,7 @@ function App:FightMondo(monster, field, generation)
 	local function ended()
 		return not monster.Parent or humanoid.Health <= 0
 	end
-	local radius, engagementRange = 18, 30
+	local radius, engagementRange = MONDO_RADIUS, MONDO_ENGAGE
 	local health, recoverAt, healing = playerHumanoid.Health, 0, false
 	local function hit()
 		if playerHumanoid.Health < health then
@@ -8303,22 +8389,25 @@ function App:FightMondo(monster, field, generation)
 	local function pathClear(from, to, escaping)
 		return self:MondoPathClear(monster, from, to, radius, escaping)
 	end
-	if not ended() and (self:Field(root.Position) ~= field or math.abs(root.Position.Y - field.Position.Y) > 12) then
-		local entry = self:MondoFightPoint(field, root.Position, center, self:Hazards(nil, monster), radius, pathClear)
-		if (not entry or not self:MoveTo(entry, generation, nil, nil, function()
-			return ended() or hit() or not pathClear(root.Position, entry, false)
-		end)) and not ended() then
-			return false
-		end
-	end
-
 	while self:BossAlive(character, generation) and not ended() do
 		hit()
+		_, playerHumanoid, root = self:Character()
+		if not root then
+			return false
+		end
 		health = playerHumanoid.Health
+		-- Not on the field yet, or knocked off it. Mondo dying on the way is fine: loot takes over.
+		if self:Field(root.Position) ~= field or self:OffField(field, root.Position, 6) then
+			if not self:ReturnToMondoField(monster, field, generation, radius, pathClear, ended) and not ended() then
+				return false
+			end
+			health = playerHumanoid.Health
+			continue
+		end
 		local ratio = health / math.max(1, playerHumanoid.MaxHealth)
 		healing = ratio < (healing and 0.8 or 0.65)
 		local retreat = healing or os.clock() < recoverAt
-		radius = retreat and 31 or 18
+		radius = retreat and MONDO_RETREAT_RADIUS or MONDO_RADIUS
 		if not retreat then
 			self:UseOil("Mondo Chick")
 		end
@@ -8361,7 +8450,9 @@ function App:FinishEventLoot(generation)
 	end
 	for field in pairs(pending.fields) do
 		self:SetStatus("Collecting " .. (pending.kind == "wnd" and "Windy" or "Mondo") .. " loot")
-		local options = pending.kind == "mon" and { skipFieldApproach = true } or nil
+		-- Mondo drops scatter to the field's edges, so loot steps do not walk back to the middle after each grab,
+		-- but a player knocked off the mountain still goes back (returnWhenOff).
+		local options = pending.kind == "mon" and { skipFieldApproach = true, returnWhenOff = 10 } or nil
 		-- Up to 15 s (30 s while drops remain), ending once nothing wanted is left: 6 s left Mondo drops behind.
 		local count, done = self:AtlasLoot(field, 15, generation, character, options)
 		pending.tokens += count
@@ -10690,6 +10781,14 @@ function App:AtlasFarmStep(field, generation, options)
 	local inField = field and not options.ignorefield
 	if inField then
 		pcall(self.GhostFieldObstacles, self, field)
+	end
+	if inField and options.skipFieldApproach and options.returnWhenOff then
+		local _, _, current = self:Character()
+		if current and self:OffField(field, current.Position, options.returnWhenOff)
+			and not self:GoToField(field, generation, options.interrupt)
+		then
+			return false, false
+		end
 	end
 	if inField and not options.skipFieldApproach then
 		-- Atlas returns to the field before every step.
