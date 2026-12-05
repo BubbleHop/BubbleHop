@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.38"
+getgenv()._bhMainRelease = "2.15.39"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1530,7 +1530,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.38",
+	Version = "2.15.39",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5051,6 +5051,11 @@ local function gameListenersReady()
 	end
 	return nil
 end
+-- True only when the game's own item listener is known to be missing (getconnections works, the remote exists, nothing
+-- listens). Unknown counts as not broken.
+function App:GameListenersBroken()
+	return gameListenersReady() == false
+end
 function App:GameClientReady()
 	local listeners = gameListenersReady()
 	if listeners ~= nil then
@@ -8232,83 +8237,59 @@ function App:MondoFightPoint(field, from, center, hazards, radius, pathClear)
 	return best
 end
 
-function App:BossFieldStep(field, generation, options)
-	local character, ended = options.character, options.ended
-	if (ended and ended()) or not self:BossAlive(character, generation) then
-		return false
-	end
-	local _, _, root = self:Character()
-	local hazards = options.farm and self:Hazards(nil, options.monster) or {}
-	local center = options.monster and self:Position(options.monster)
-	local radius = options.radius or 0
-	local function flatDistance(a, b)
-		return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
-	end
-	local engage, pathClear = options.engagementRange, options.pathClear
-	local function moveUnsafe(target)
-		local current = options.monster and self:Position(options.monster)
-		return (ended and ended()) or (options.hit and options.hit())
-			or (pathClear and not pathClear(root.Position, target, false))
-			or (current and (flatDistance(root.Position, current) < radius
-			or (engage and (flatDistance(target, current) > engage
-				or not Logic.bossPathClear(root.Position, target, current, radius)))))
-	end
-	if center and engage then
-		local distance = flatDistance(root.Position, center)
-		if distance < radius or (not options.retreat and distance > engage)
-			or not pathClear(root.Position, root.Position, false)
-		then
-			local point = self:MondoFightPoint(field, root.Position, center, hazards, radius, pathClear)
-			if point then
-				-- Continuous: no stop between steps, so the fight moves smoothly instead of start-stop.
-				self:WalkBossPoint(point, generation, 2, character, function()
-					local current = self:Position(options.monster)
-					if ended() or not current then
-						return true
-					end
-					return (not options.retreat and options.hit and options.hit())
-						or (not options.retreat and flatDistance(point, current) > engage)
-						or not pathClear(root.Position, point, true)
-				end, true)
-			elseif distance < radius then
-				-- No ring point fits (Mondo against an edge): run for the field corner or edge farthest from it.
-				local far, farthest
-				for _, spot in ipairs(self:BossFieldPoints(field)) do
-					local away = flatDistance(spot, center)
-					if not farthest or away > farthest then
-						far, farthest = spot, away
-					end
-				end
-				self:WalkBossPoint(far, generation, 3, character, function()
-					local current = self:Position(options.monster)
-					return ended() or not current or flatDistance(root.Position, current) >= radius
-				end, true)
-			else
-				self:CancelMovement()
-			end
-			Services.RunService.Heartbeat:Wait()
-			return false
-		end
-	end
-	if options.retreat then
-		self:CancelMovement()
-		Services.RunService.Heartbeat:Wait()
-		return false
-	end
-	if options.farm and self:EscapeFieldMobs(field, generation, character, hazards, nil, function()
-		return (ended and ended()) or (options.hit and options.hit())
-			or (pathClear and not pathClear(root.Position, root.Position, false))
-	end) then
-		return false
-	end
+local function flatDistance(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
 
+-- Mondo spacing for one fight step: too close, too far or on a path Mondo is about to cross, walk to the nearest
+-- free fight ring point (or the farthest field corner when none fits). True when this step was spent moving.
+function App:BossKeepDistance(field, generation, options, root, center, hazards)
+	local character, ended, pathClear = options.character, options.ended, options.pathClear
+	local radius, engage = options.radius or 0, options.engagementRange
+	local distance = flatDistance(root.Position, center)
+	if distance < radius or (not options.retreat and distance > engage)
+		or not pathClear(root.Position, root.Position, false)
+	then
+		local point = self:MondoFightPoint(field, root.Position, center, hazards, radius, pathClear)
+		if point then
+			-- Continuous: no stop between steps, so the fight moves smoothly instead of start-stop.
+			self:WalkBossPoint(point, generation, 2, character, function()
+				local current = self:Position(options.monster)
+				if ended() or not current then
+					return true
+				end
+				return (not options.retreat and options.hit and options.hit())
+					or (not options.retreat and flatDistance(point, current) > engage)
+					or not pathClear(root.Position, point, true)
+			end, true)
+		elseif distance < radius then
+			-- No ring point fits (Mondo against an edge): run for the field corner or edge farthest from it.
+			local far, farthest
+			for _, spot in ipairs(self:BossFieldPoints(field)) do
+				local away = flatDistance(spot, center)
+				if not farthest or away > farthest then
+					far, farthest = spot, away
+				end
+			end
+			self:WalkBossPoint(far, generation, 3, character, function()
+				local current = self:Position(options.monster)
+				return ended() or not current or flatDistance(root.Position, current) >= radius
+			end, true)
+		else
+			self:CancelMovement()
+		end
+		Services.RunService.Heartbeat:Wait()
+		return true
+	end
+	return false
+end
+
+-- The nearest wanted token for a fight step: in the field (and within reach of the monster), not skipped, on a safe
+-- path. Token Link first when options.tokenLink. Returns the token and its icon.
+function App:BossFieldToken(field, options, root, center, hazards, inField)
+	local pathClear, radius, engage = options.pathClear, options.radius or 0, options.engagementRange
 	local folder = workspace:FindFirstChild("Collectibles")
 	local selected, selectedIcon, score
-	local fieldFrame, halfX, halfZ = field.CFrame, field.Size.X / 2 + 3, field.Size.Z / 2 + 3
-	local function inField(position)
-		local point = fieldFrame:PointToObjectSpace(position)
-		return math.abs(point.X) <= halfX and math.abs(point.Z) <= halfZ and (not engage or math.abs(point.Y) <= 12)
-	end
 	for _, token in ipairs(folder and folder:GetChildren() or {}) do
 		if
 			token:IsA("BasePart")
@@ -8334,6 +8315,48 @@ function App:BossFieldStep(field, generation, options)
 			end
 		end
 	end
+	return selected, selectedIcon
+end
+
+function App:BossFieldStep(field, generation, options)
+	local character, ended = options.character, options.ended
+	if (ended and ended()) or not self:BossAlive(character, generation) then
+		return false
+	end
+	local _, _, root = self:Character()
+	local hazards = options.farm and self:Hazards(nil, options.monster) or {}
+	local center = options.monster and self:Position(options.monster)
+	local radius = options.radius or 0
+	local engage, pathClear = options.engagementRange, options.pathClear
+	local function moveUnsafe(target)
+		local current = options.monster and self:Position(options.monster)
+		return (ended and ended()) or (options.hit and options.hit())
+			or (pathClear and not pathClear(root.Position, target, false))
+			or (current and (flatDistance(root.Position, current) < radius
+			or (engage and (flatDistance(target, current) > engage
+				or not Logic.bossPathClear(root.Position, target, current, radius)))))
+	end
+	if center and engage and self:BossKeepDistance(field, generation, options, root, center, hazards) then
+		return false
+	end
+	if options.retreat then
+		self:CancelMovement()
+		Services.RunService.Heartbeat:Wait()
+		return false
+	end
+	if options.farm and self:EscapeFieldMobs(field, generation, character, hazards, nil, function()
+		return (ended and ended()) or (options.hit and options.hit())
+			or (pathClear and not pathClear(root.Position, root.Position, false))
+	end) then
+		return false
+	end
+
+	local fieldFrame, halfX, halfZ = field.CFrame, field.Size.X / 2 + 3, field.Size.Z / 2 + 3
+	local function inField(position)
+		local point = fieldFrame:PointToObjectSpace(position)
+		return math.abs(point.X) <= halfX and math.abs(point.Z) <= halfZ and (not engage or math.abs(point.Y) <= 12)
+	end
+	local selected, selectedIcon = self:BossFieldToken(field, options, root, center, hazards, inField)
 	local target = selected and selected.Position
 	local precise
 	-- Precise targets come before ordinary tokens in every boss fight; loot windows skip them.
@@ -8516,6 +8539,10 @@ function App:FinishEventLoot(generation)
 		local options, seconds = nil, 15
 		if pending.kind == "mon" then
 			options, seconds = self:MondoLootOptions(pending), 45
+			if not pending.recorded and not pending.ring then
+				pending.recorded = true
+				pcall(self.RecordSproutDrops, self, field, "mondo", options.lootValues)
+			end
 		end
 		-- Windy: up to 15 s (30 s while drops remain). Mondo: the owner's order (Logic.MondoLootOrder), open while any
 		-- wanted drop is still on the ground (up to 60 s), closing 2.5 s after the last one once 6 s have passed so the
@@ -10574,12 +10601,14 @@ end
 -- Saves where a popped sprout's drops landed (icon, value, rank, x, z relative to the player) to
 -- <Prefix>.sproutdrops.json, the last 30 sprouts, for the loot replay test (tests compare
 -- Logic.pickLoot against nearest-first on real layouts). Small, and written once per sprout.
-function App:RecordSproutDrops(field)
+-- kind "mondo" (2.15.39) writes <Prefix>.mondodrops.json with Mondo's ranks, so its real drop mix and the sticker and
+-- hive skin icons are confirmed from kills.
+function App:RecordSproutDrops(field, kind, values)
 	local _, _, root = self:Character()
 	if not root or not field then
 		return
 	end
-	local loot, drops = self:LootValues(), {}
+	local loot, drops = values or self:LootValues(), {}
 	local frame = field.CFrame
 	for token in pairs(self:TrackedTokens()) do
 		if token.Parent and token:IsA("BasePart") and token.Transparency < 0.1 then
@@ -10600,7 +10629,7 @@ function App:RecordSproutDrops(field)
 	if #drops == 0 then
 		return
 	end
-	local path = self.Prefix .. ".sproutdrops.json"
+	local path = self.Prefix .. "." .. (kind or "sprout") .. "drops.json"
 	local saved = self:Read(path, {})
 	if type(saved) ~= "table" then
 		saved = {}
@@ -14081,6 +14110,7 @@ function App:SchedulerState(ran)
 		pcall(self.PrunePerformance, self)
 		pcall(self.PruneObjectMaps, self)
 		pcall(self.CheckMemory, self)
+		pcall(self.CheckGameClient, self)
 	end
 	local target = not self.Hopping and self:FindTarget() or nil
 	local event = not target and self.Config.room ~= "" and Backend:NextEvent() or nil
@@ -14148,10 +14178,13 @@ function App:RunPicked(kind, state, generation, ran)
 			self:FightTarget(state.targetInfo, generation)
 		elseif kind == "report" then
 			self:TakeReport(state.eventInfo, generation)
-		elseif self.MemoryHigh and not self.Hopping then
+		elseif (self.MemoryHigh or self.ClientBroken) and not self.Hopping then
 			self:CheckTakeGone()
-			self:SetStatus("Memory is high; rejoining a fresh server")
-			self.MemoryHigh = self:Hop(generation, nil, true) ~= true and self.MemoryHigh or nil
+			self:SetStatus(self.ClientBroken and "Bee Swarm's client is broken here; joining a fresh server"
+				or "Memory is high; rejoining a fresh server")
+			if self:Hop(generation, nil, true) == true then
+				self.MemoryHigh, self.ClientBroken = nil, nil
+			end
 		else
 			self:CheckTakeGone()
 			self:WaitOrHopAlone(generation)
@@ -14755,6 +14788,27 @@ function App:CheckMemory()
 		self:Log(("Memory %d MB (%d MB above this server's start); rejoining when idle"):format(mb, mb - self.MemoryBase))
 	end
 	self.MemoryHigh = high
+end
+
+-- 2.15.39: a game client whose own set-up stopped (its item listener missing: another script required a game module
+-- too early, or the start-up race of 2.15.36) cannot collect tokens or show loot, so farming there wastes the server.
+-- Two checks a minute apart that both find the listener missing mark the client broken; the idle step then joins a
+-- fresh server. Unknown (no getconnections) never counts.
+function App:CheckGameClient()
+	if not self:GameListenersBroken() then
+		self.ClientBrokenSeen = nil
+		return false
+	end
+	if not self.ClientBrokenSeen then
+		self.ClientBrokenSeen = true
+		return false
+	end
+	if not self.ClientBroken then
+		self:Log("Bee Swarm's item listener is missing (its client set-up stopped); joining a fresh server when idle")
+		self.Stats.brokenClients = Logic.number(self.Stats.brokenClients, 0, 0) + 1
+	end
+	self.ClientBroken = true
+	return true
 end
 
 -- Says when the last session in another server ended without a hop, rejoin or stop (a crash, kick or close), and
