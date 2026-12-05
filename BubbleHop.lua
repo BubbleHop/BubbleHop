@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.32"
+getgenv()._bhMainRelease = "2.15.33"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.32",
+	Version = "2.15.33",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -7715,9 +7715,9 @@ function App:FightWindyPlatform(bee, field, generation)
 			local here = self:Field(center)
 			local heading, travelling = self:WindyDestination(monster)
 			local inside = field and field.CFrame:PointToObjectSpace(center)
-			local away = not inside or math.abs(inside.X) > field.Size.X / 2 + WINDY_FIELD_MARGIN
+			local leftField = not inside or math.abs(inside.X) > field.Size.X / 2 + WINDY_FIELD_MARGIN
 				or math.abs(inside.Z) > field.Size.Z / 2 + WINDY_FIELD_MARGIN
-			if travelling and away and heading and heading ~= here and heading ~= field then
+			if travelling and leftField and heading and heading ~= here and heading ~= field then
 				-- The bee is flying to another field: go straight there instead of trailing it.
 				if not self:FieldAllowed(heading) then
 					break
