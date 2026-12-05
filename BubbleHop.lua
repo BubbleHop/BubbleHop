@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.37"
+getgenv()._bhMainRelease = "2.15.38"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -404,6 +404,7 @@ Logic.SproutLoot = {
 	["Royal Jelly"] = { "1471882621" },
 	["Star Treat"] = { "2028603146" },
 	["Field Dice"] = { "2863468407" },
+	["Micro-Converter"] = { "2863122826" }, -- from the game's item list (checked live 2026-12-05)
 	["Loaded Dice"] = { "8055428094" },
 	["Cloud Vial"] = { "3030569073" },
 	["Tropical Drink"] = { "3835877932" },
@@ -439,6 +440,25 @@ Logic.LootOrder = {
 	{ "Snowflake" },
 	{ "Festive Blessing", "Beesmas Cheer" },
 }
+-- The owner's Mondo Chick loot order (2026-12-05), rank 1 first, from the wiki's drop list. Everything Mondo drops that
+-- is not listed comes last, nearest-first; Treat and honey are never walked to. Snowglobe is Beesmas only and missing
+-- from the game's item list outside Beesmas, so it ranks only when the game lists it.
+Logic.MondoLootOrder = {
+	{ "Star Treat" },
+	{ "Mythic Egg" },
+	{ "Basic Pink Hive Skin" },
+	{ "Snowglobe" },
+	{ "Small Blue Chick Sticker" },
+	{ "Magic Bean" },
+	{ "Star Jelly" },
+	{ "Field Dice" },
+	{ "Micro-Converter" },
+	{ "Neonberry" },
+	{ "Bitterberry" },
+	{ "Snowflake" },
+}
+-- Owner: Micro-Converters are skipped once the bag holds 15 or more.
+Logic.MondoLootCaps = { ["Micro-Converter"] = 15 }
 -- Never targeted (honey token, Treat, Royal Jelly); still picked up when walked over.
 Logic.LootIgnoredIcons = { "1472135114", "2028574353", "1471882621" }
 Logic.LootIgnoredNames = { treat = true, royaljelly = true, honey = true }
@@ -482,14 +502,30 @@ end
 -- icon id -> { value, rank } for sprout drops (value from Logic.lootWorth).
 -- Icons come from Logic.SproutLoot and from the game's own item list (EggTypes), which also covers
 -- items missing from Logic.SproutLoot. Ignored icons get value 0; icons of no known item are absent.
-function Logic.lootTable(eggTypes)
+-- Ranked stickers (and hive skins, which the game lists as stickers) from the game's sticker list.
+local function addStickerLoot(stickers, rankOf, add)
+	for name, sticker in pairs(type(stickers) == "table" and stickers or {}) do
+		local image = type(sticker) == "table" and type(sticker.Image) == "string" and sticker.Image:match("%d+")
+		local rank = image and (rankOf(name) or rankOf(sticker.Name))
+		if rank then
+			add(image, rank)
+		end
+	end
+end
+
+-- order: Logic.LootOrder (sprouts, the default) or another owner's order such as Logic.MondoLootOrder, whose ranks are
+-- worth (number of ranks + 2 - rank) and where unlisted eggs are not lifted to rank 1. stickers: the game's sticker
+-- list (name -> { Image = asset }), matched by name or name .. " Sticker" (Mondo's sticker and hive skin drops).
+function Logic.lootTable(eggTypes, order, stickers)
+	order = order or Logic.LootOrder
+	local sproutOrder = order == Logic.LootOrder
 	local byName, loot = {}, {}
 	local function add(icon, rank)
 		if icon and loot[icon] == nil then
-			loot[icon] = { Logic.lootWorth(rank), rank }
+			loot[icon] = { sproutOrder and Logic.lootWorth(rank) or (#order + 2 - rank), rank }
 		end
 	end
-	for rank, names in ipairs(Logic.LootOrder) do
+	for rank, names in ipairs(order) do
 		for _, name in ipairs(names) do
 			byName[Logic.lootKey(name)] = rank
 			for _, icon in ipairs(Logic.SproutLoot[name] or {}) do
@@ -505,12 +541,12 @@ function Logic.lootTable(eggTypes)
 			return nil
 		end
 		local key = Logic.lootKey(text)
-		return byName[key] or byName[key .. "egg"]
+		return byName[key] or byName[key .. "egg"] or byName[key .. "sticker"]
 	end
 	-- Items the order leaves out (Mythic, Star and gifted eggs, dice, potions, waxes...)
 	-- used to have no value, so a sprout that dropped only those was finished with nothing picked up. Unlisted
 	-- eggs now share rank 1 with Diamond Egg and every other unlisted item comes after the last tier.
-	local last = #Logic.LootOrder + 1
+	local last = #order + 1
 	local function unlistedRank(...)
 		for i = 1, select("#", ...) do
 			local text = select(i, ...)
@@ -519,7 +555,7 @@ function Logic.lootTable(eggTypes)
 				if Logic.LootIgnoredNames[key] then
 					return nil
 				end
-				if key:sub(-3) == "egg" then
+				if sproutOrder and key:sub(-3) == "egg" then
 					return 1
 				end
 			end
@@ -545,6 +581,7 @@ function Logic.lootTable(eggTypes)
 			add(icon, rank)
 		end
 	end
+	addStickerLoot(stickers, rankOf, add)
 	for _, entry in ipairs(items) do
 		local key, item = entry[1], entry[2]
 		local rank = unlistedRank(key, item.DisplayName, item.Name)
@@ -562,7 +599,7 @@ end
 -- value divided by walk time plus sweep time. Ranks up to LOOT_TOP_RANK go first, best rank then nearest.
 -- keep = the token chosen last step: it stays first unless another scores LOOT_SWITCH times better.
 -- Grid cells keep the work near linear: about 9 cell reads per drop instead of comparing every pair.
-function Logic.pickLoot(tokens, origin, speed, keep)
+function Logic.pickLoot(tokens, origin, speed, keep, topRank)
 	local cell, grid = Logic.LOOT_CLUSTER, {}
 	local function cellKey(x, z)
 		return (x + 4096) * 8192 + (z + 4096)
@@ -599,7 +636,7 @@ function Logic.pickLoot(tokens, origin, speed, keep)
 		else
 			entry.score = total / (entry.distance / speed + count * Logic.LOOT_SWEEP)
 		end
-		entry.top = (entry.rank or math.huge) <= Logic.LOOT_TOP_RANK
+		entry.top = (entry.rank or math.huge) <= (topRank or Logic.LOOT_TOP_RANK)
 	end
 	table.sort(tokens, function(a, b)
 		if a.top ~= b.top then
@@ -1493,7 +1530,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.37",
+	Version = "2.15.38",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -8389,6 +8426,7 @@ function App:FightMondo(monster, field, generation)
 	local function pathClear(from, to, escaping)
 		return self:MondoPathClear(monster, from, to, radius, escaping)
 	end
+	local lastCenter = center
 	while self:BossAlive(character, generation) and not ended() do
 		hit()
 		_, playerHumanoid, root = self:Character()
@@ -8396,6 +8434,9 @@ function App:FightMondo(monster, field, generation)
 			return false
 		end
 		health = playerHumanoid.Health
+		-- Mondo can fall off Mountain Top into another field (wiki); the fight follows it there.
+		lastCenter = self:Position(monster) or lastCenter
+		field = self:Field(lastCenter) or field
 		-- Not on the field yet, or knocked off it. Mondo dying on the way is fine: loot takes over.
 		if self:Field(root.Position) ~= field or self:OffField(field, root.Position, 6) then
 			if not self:ReturnToMondoField(monster, field, generation, radius, pathClear, ended) and not ended() then
@@ -8429,14 +8470,36 @@ function App:FightMondo(monster, field, generation)
 	end
 	self:CancelMovement()
 	self.Completed[monster] = true
+	self:QueueMondoLoot(field, lastCenter, before, level)
+	return self:FinishEventLoot(generation)
+end
+
+-- Mondo's drops land in the field it dies in, or in a ring around it when it dies outside every field (wiki). The
+-- ring is looted around that spot (pending.ring) instead of in the field the fight started in.
+function App:QueueMondoLoot(field, deathPosition, before, level)
+	local deathField = deathPosition and self:Field(deathPosition)
 	self.PendingEventLoot = {
 		kind = "mon",
 		before = before,
-		fields = { [field] = true },
+		fields = { [deathField or field] = true },
+		ring = deathPosition and not deathField and deathPosition or nil,
 		level = level,
 		tokens = 0,
 	}
-	return self:FinishEventLoot(generation)
+end
+
+-- Mondo drops scatter to the field's edges, so loot steps do not walk back to the middle after each grab, but a player
+-- knocked off the mountain still goes back (returnWhenOff). A ring outside every field is looted within 60 studs of
+-- where Mondo died.
+function App:MondoLootOptions(pending)
+	local options = {
+		skipFieldApproach = true, returnWhenOff = 10, sprout = true, minSeconds = 6, radius = 1.25,
+		lootValues = self:MondoLootValues(), topRank = #Logic.MondoLootOrder,
+	}
+	if pending.ring then
+		options.ignorefield, options.origin, options.range = true, pending.ring, 60
+	end
+	return options
 end
 
 function App:FinishEventLoot(generation)
@@ -8450,11 +8513,14 @@ function App:FinishEventLoot(generation)
 	end
 	for field in pairs(pending.fields) do
 		self:SetStatus("Collecting " .. (pending.kind == "wnd" and "Windy" or "Mondo") .. " loot")
-		-- Mondo drops scatter to the field's edges, so loot steps do not walk back to the middle after each grab,
-		-- but a player knocked off the mountain still goes back (returnWhenOff).
-		local options = pending.kind == "mon" and { skipFieldApproach = true, returnWhenOff = 10 } or nil
-		-- Up to 15 s (30 s while drops remain), ending once nothing wanted is left: 6 s left Mondo drops behind.
-		local count, done = self:AtlasLoot(field, 15, generation, character, options)
+		local options, seconds = nil, 15
+		if pending.kind == "mon" then
+			options, seconds = self:MondoLootOptions(pending), 45
+		end
+		-- Windy: up to 15 s (30 s while drops remain). Mondo: the owner's order (Logic.MondoLootOrder), open while any
+		-- wanted drop is still on the ground (up to 60 s), closing 2.5 s after the last one once 6 s have passed so the
+		-- whole drop burst has landed.
+		local count, done = self:AtlasLoot(field, seconds, generation, character, options)
 		pending.tokens += count
 		if not done and not self:LootGiveUp(pending, generation, pending.kind == "wnd" and "Windy" or "Mondo") then
 			return false
@@ -9709,6 +9775,19 @@ function App:RoboChallenge()
 	return nil
 end
 
+-- True when a Balloon Blessing refresh is due and looks possible (pass and bees), without marking an attempt. A Main
+-- waiting for reports in an empty server holds no hive, and the refresh needs one, so this claims a hive like a full
+-- bag does (open worry 3, 2.15.38).
+function App:BlessingDue()
+	if not self.Config.refreshblessing or os.time() < (self.Stats.nextBlessingAttempt or 0) then
+		return false
+	end
+	local remaining = self:BalloonBlessingRemaining()
+	return remaining ~= nil and remaining > 0 and remaining <= self.Config.blessingminutes * 60
+		and not self:RoboChallenge()
+		and (tonumber(self:Inventory().RoboPass) or 0) >= 1 and self:BeeCount() >= 25
+end
+
 -- Robo Bear's platform when a Balloon Blessing refresh is due and possible, else nil. Marks the attempt
 -- (next one in 5 minutes) once the blessing is low enough, so a refresh that cannot happen is not
 -- checked every loop pass.
@@ -10540,6 +10619,29 @@ function App:LootValues()
 	return self.SproutLootValues
 end
 
+-- Mondo loot values (Logic.MondoLootOrder), with the game's sticker list for the sticker and hive skin drops. Built
+-- fresh for each loot window: an item at its cap (Logic.MondoLootCaps, from the bag) is never walked to.
+function App:MondoLootValues()
+	if not self.MondoLootBase then
+		local stickers
+		pcall(function()
+			local module = require(Storage.Stickers.StickerTypes)
+			stickers = type(module.GetTypes) == "function" and module.GetTypes() or module
+		end)
+		self.MondoLootBase = Logic.lootTable(self.EggTypes, Logic.MondoLootOrder, stickers)
+	end
+	local values = table.clone(self.MondoLootBase)
+	local bag = self:Inventory()
+	for name, cap in pairs(Logic.MondoLootCaps) do
+		if (tonumber(bag[name]) or 0) >= cap then
+			for _, icon in ipairs(Logic.SproutLoot[name] or {}) do
+				values[icon] = { 0, math.huge }
+			end
+		end
+	end
+	return values
+end
+
 -- Icons seen during sprout loot with no rank, so new drops can be added to the order. Most are bee
 -- ability tokens, so they go to <Prefix>.unranked.json (up to 50 a session), not the user's log.
 function App:NoteUnknownLoot(icon)
@@ -10554,14 +10656,14 @@ end
 
 -- Picks the sprout drop to walk to: best by Logic.pickLoot, and the first of those that is safe.
 -- Safety checks run only down the ranked list until one passes, not on every drop.
-function App:PickSproutLoot(candidates, rootPosition, character, hazards, frame)
+function App:PickSproutLoot(candidates, rootPosition, character, hazards, frame, topRank)
 	if #candidates == 0 then
 		self.LootTarget = nil
 		return nil
 	end
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local speed = humanoid and humanoid.WalkSpeed or 0
-	for _, entry in ipairs(Logic.pickLoot(candidates, rootPosition, speed > 0 and speed or 30, self.LootTarget)) do
+	for _, entry in ipairs(Logic.pickLoot(candidates, rootPosition, speed > 0 and speed or 30, self.LootTarget, topRank)) do
 		if self:SafePosition(entry.position, nil, hazards) then
 			local direct = self:FieldPathSafe(rootPosition, entry.position, hazards)
 			if direct or frame then
@@ -10836,7 +10938,7 @@ function App:AtlasFarmStep(field, generation, options)
 	local origin, range = options.origin, options.range
 	-- Sprout loot uses the fixed loot order and group scoring (Logic.pickLoot) instead of nearest-first.
 	local sprout = options.loot and options.sprout
-	local lootValues = self:LootValues()
+	local lootValues = options.lootValues or self:LootValues()
 	-- A move that fails instantly must still yield, or a farming loop would never let a frame pass.
 	local function settle()
 		if os.clock() == now then
@@ -10852,7 +10954,7 @@ function App:AtlasFarmStep(field, generation, options)
 		found.others, found.pending
 	local candidates = found.candidates
 	if sprout then
-		best = self:PickSproutLoot(candidates, rootPosition, character, hazards, frame)
+		best = self:PickSproutLoot(candidates, rootPosition, character, hazards, frame, options.topRank)
 	end
 	-- Token Link comes first, as in Atlas, but only when it has other drops to pull in.
 	local chosen = best
@@ -13707,10 +13809,11 @@ function App:RunMaintenance(generation, mayYield)
 		return false
 	end
 	-- Hives are claimed only for a visible target (2.14.1), so a Main waiting for reports in an empty server never
-	-- converted a full bag. A full bag (or a conversion already under way) claims one, unless a report is waiting.
+	-- converted a full bag. A full bag (or a conversion already under way) claims one, unless a report is waiting, and
+	-- since 2.15.38 so does a Balloon Blessing refresh that is due.
 	if not self:OwnHive() then
-		local bagFull = self.ConversionPending or self:PollenFull()
-		if not bagFull or (interrupt and interrupt()) or not self:ClaimHive(generation) then
+		local due = self.ConversionPending or self:PollenFull() or self:BlessingDue()
+		if not due or (interrupt and interrupt()) or not self:ClaimHive(generation) then
 			return self:IsRunning(generation)
 		end
 	end
