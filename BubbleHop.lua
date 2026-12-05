@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.28"
+getgenv()._bhMainRelease = "2.15.29"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1479,7 +1479,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.28",
+	Version = "2.15.29",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5167,9 +5167,48 @@ function App:RestoreCollision()
 	table.clear(self.Collision)
 end
 
+-- The map's own parts, for ground checks.
+function App:MapRay()
+	if not self.MapRayParams then
+		local include = {}
+		for _, name in ipairs({ "Map", "Decorations", "Gates" }) do
+			local folder = workspace:FindFirstChild(name)
+			if folder then
+				include[#include + 1] = folder
+			end
+		end
+		self.MapRayParams = RaycastParams.new()
+		self.MapRayParams.FilterType = Enum.RaycastFilterType.Include
+		self.MapRayParams.FilterDescendantsInstances = include
+	end
+	return self.MapRayParams
+end
+
+-- Flights turn collision off and fly straight, so they can pass through a hill. A flight cut short there (a Vicious
+-- found mid-flight) turned collision back on inside the ground and the character fell into the void under the map
+-- (owner report, 2.15.28). If nothing is under the character but there is ground above it, put it back on top.
+function App:Unbury(root)
+	local params = self:MapRay()
+	local position = root.Position
+	local below = workspace:Raycast(position, Vector3.new(0, -60, 0), params)
+	-- The white plane under the map (Map.Ground.WhitePlane, WhitePlaneRoof at about -29) is not ground to stand on.
+	if below and not below.Instance:FindFirstAncestor("WhitePlane") and not below.Instance:FindFirstAncestor("WhitePlaneRoof") then
+		return false -- standing over ground (or under a roof): fine
+	end
+	local above = workspace:Raycast(position + Vector3.new(0, 300, 0), Vector3.new(0, -298, 0), params)
+	if not above then
+		return false
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = CFrame.new(above.Position + Vector3.new(0, 4, 0)) * root.CFrame.Rotation
+	self:Log(("Was inside the ground after a flight; moved back on top (%d studs up)"):format(above.Position.Y - position.Y))
+	return true
+end
+
 function App:CancelMovement()
 	self.MovementSerial = (self.MovementSerial or 0) + 1
 	self.Moving = false
+	local flew = self.MovementObjects ~= nil
 	if self.MovementObjects then
 		for _, object in ipairs(self.MovementObjects) do
 			object:Destroy()
@@ -5188,9 +5227,31 @@ function App:CancelMovement()
 	end
 	local _, humanoid, root = self:Character()
 	if root then
+		if flew then
+			pcall(self.Unbury, self, root)
+		end
 		humanoid:MoveTo(root.Position)
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
+end
+
+-- Below the normal map (every field floor is at 0 or higher; the white-plane roof under it is at about -29) but above
+-- the game's own white-plane area (about -1588).
+local VOID_TOP, VOID_BOTTOM = -20, -1400
+function App:InVoid()
+	local _, _, root = self:Character()
+	local y = root and root.Position.Y
+	return y ~= nil and y < VOID_TOP and y > VOID_BOTTOM
+end
+
+-- Under the map anyway (a fall the flight check missed): fly back up to the hive.
+function App:RecoverFromVoid(generation)
+	local spawn = Player:FindFirstChild("SpawnPos")
+	local target = spawn and spawn.Value.Position + Vector3.new(0, 3, 0) or Vector3.new(0, 10, 300)
+	local _, _, root = self:Character()
+	self:Log(("Under the map (height %d); flying back to the hive"):format(root and root.Position.Y or 0))
+	self:SetStatus("Under the map; flying back")
+	return self:MoveTo(target, generation, true)
 end
 
 function App:AtlasRoute(from, target, rejected)
@@ -13667,6 +13728,12 @@ end
 
 -- Runs one picked task in its own thread and waits for it. Returns how long to wait before the next pick.
 function App:RunPicked(kind, state, generation, ran)
+	if not self.Hopping and self:InVoid() then
+		self:RunTask("void", generation, function()
+			self:RecoverFromVoid(generation)
+		end)
+		return 0.25
+	end
 	if kind == "wait" then
 		return 0.25
 	elseif kind == "look" then
