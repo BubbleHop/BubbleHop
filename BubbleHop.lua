@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.29"
+getgenv()._bhMainRelease = "2.15.30"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1479,7 +1479,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.29",
+	Version = "2.15.30",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4965,7 +4965,9 @@ end
 -- * No data or character after LOADING_REJOIN_SECONDS: rejoin (RejoinStuck).
 -- After a hop to a searcher's report the find is gone within minutes, so the screen is hidden after
 -- LOADING_HIDE_URGENT once everything the script needs has loaded (it only covers the view; the game keeps loading).
-local LOADING_HIDE_SECONDS, LOADING_REJOIN_SECONDS, LOADING_HIDE_URGENT = 20, 75, 5
+-- 2.15.30: the screen stays up while the game preloads its assets, which takes ages on slow devices and on every hop
+-- (owner request); everything the script needs is already in, so it now goes after 2 s instead of 20.
+local LOADING_HIDE_SECONDS, LOADING_REJOIN_SECONDS, LOADING_HIDE_URGENT = 2, 75, 2
 local function gameLoaded()
 	local ok, loaded = pcall(function()
 		return game:IsLoaded()
@@ -9056,6 +9058,20 @@ end
 -- different server: not taken by another account, not visited recently, not just scanned by the
 -- room's searchers, under "Max in server", emptier and older first. When its directory runs low it
 -- asks us to load one page of Roblox's list for it. Returns nil when the backend cannot help.
+-- The lighting clock and server time, as the Searcher sends them (Searcher:ClockObservation).
+function App:ClockObservation()
+	local lighting = Services.Lighting.ClockTime
+	if type(lighting) ~= "number" or not (lighting >= 0 and lighting < 24) then
+		return nil
+	end
+	local timer = workspace:FindFirstChild("ServerTime")
+	local seconds = timer and timer:IsA("NumberValue") and timer.Value
+	return {
+		lighting = lighting,
+		serverSeconds = type(seconds) == "number" and seconds >= 0 and seconds <= 1e9 and seconds or nil,
+	}
+end
+
 function App:LeaseServer(generation, deadline)
 	-- Saved in Stats because the script reloads in every server.
 	if self.Config.nobackend or self.Config.relay:gsub("/+$", "") ~= Defaults.relay or os.time() < (tonumber(self.Stats.leaseRetry) or 0) then
@@ -9077,6 +9093,9 @@ function App:LeaseServer(generation, deadline)
 			failed = failed,
 			maxp = self.Config.maxplayers,
 			list = page,
+			-- A solo Main scans every server it visits, like a Searcher: its night sample feeds the backend's night
+			-- ranking (R3), which then sends everyone to servers about to have, or just had, a night.
+			clock = not self.Config.donthop and self:ClockObservation() or nil,
 		}, remaining)
 		if not response or response.StatusCode ~= 200 then
 			-- Let a slow or temporarily unavailable relay recover. An unsupported route stays out longer.
@@ -13240,7 +13259,7 @@ function UI:Build()
 	self:BuildLevelPage("vicious", "Vicious", "Vicious Bee", "FARMING", "vic")
 	self:BuildSproutsPage()
 	local windy = self:BuildLevelPage("windy", "Windy", "Windy Bee", nil, "windy")
-	self:Toggle(windy, "Donate Cloud Vials to the Wind Shrine", "windshrine")
+	self:Toggle(windy, "Donate Cloud Vials", "windshrine")
 	self:Slider(windy, "Donate at", "shrinevials", "", 1, 10, 1, " vials")
 	self:BuildBossesPage()
 	self:BuildPlantersPage()
