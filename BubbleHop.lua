@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.33"
+getgenv()._bhMainRelease = "2.15.34"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- Server changes reload the published BubbleHop build through the local boot loader.
 -- No key system, external UI loader, generated dispatch loops, or developer telemetry.
@@ -1493,7 +1493,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.33",
+	Version = "2.15.34",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -7582,6 +7582,35 @@ function App:WindyPlatformTarget(center, standY)
 	return best and best.Position, best
 end
 
+-- Each wild Windy level has a timer (MonsterTypes "Windy Bee": Timeout 300, ShowTimer, read live). When it runs out,
+-- Windy flies away; following it only drags the character across the map (owner: "just ignore it"). Remaining time from
+-- the timer shown on the bee when there is one (m:ss), otherwise 300 s from when this script first saw that level.
+local WINDY_TIMEOUT, WINDY_TIMEOUT_GRACE = 300, 3
+function App:WindyTimedOut(monster)
+	self.WindyFirstSeen = self.WindyFirstSeen or {}
+	local first = self.WindyFirstSeen[monster]
+	if not first then
+		first = os.clock()
+		self.WindyFirstSeen[monster] = first
+	end
+	local shown
+	pcall(function()
+		for _, object in ipairs(monster:GetDescendants()) do
+			if object:IsA("TextLabel") then
+				local minutes, seconds = tostring(object.Text):match("^%s*(%d+):(%d%d)%s*$")
+				if minutes then
+					shown = tonumber(minutes) * 60 + tonumber(seconds)
+					break
+				end
+			end
+		end
+	end)
+	if shown then
+		return shown <= WINDY_TIMEOUT_GRACE
+	end
+	return os.clock() - first >= WINDY_TIMEOUT - WINDY_TIMEOUT_GRACE
+end
+
 -- Windy's resting NPC on its cloud; it moves to a new field after each level.
 function App:WindyCloud()
 	local npcs = workspace:FindFirstChild("NPCBees")
@@ -7691,7 +7720,9 @@ function App:FightWindyPlatform(bee, field, generation)
 		-- Between fields the bee is over no field yet; the travel step below takes us to where it lands.
 		local currentField = position and self:Field(position)
 		-- Windy climbs a level after each defeat; stop once it passes your maximum.
-		if not humanoid or (currentField and not self:FieldAllowed(currentField)) or not Logic.windyAllowed(self.Config, level) then
+		if not humanoid or (currentField and not self:FieldAllowed(currentField)) or not Logic.windyAllowed(self.Config, level)
+			or self:WindyTimedOut(monster)
+		then
 			self.Completed[monster] = true
 			break
 		end
@@ -7711,6 +7742,10 @@ function App:FightWindyPlatform(bee, field, generation)
 			local center = self:Position(monster)
 			if not center then
 				break
+			end
+			if self:WindyTimedOut(monster) then
+				self:Log(("Level %d Windy's timer ran out; letting it fly away"):format(level))
+				break -- the code after this loop marks it done and ends the fight (it is still alive)
 			end
 			local here = self:Field(center)
 			local heading, travelling = self:WindyDestination(monster)
@@ -7934,6 +7969,11 @@ function App:FightWindy(bee, field, _, generation)
 		local monster = windyMonster()
 		-- Windy climbs a level after each defeat; stop once it passes your maximum.
 		if monster and not Logic.windyAllowed(self.Config, self:MonsterLevel(monster)) then
+			self.Completed[monster] = true
+			break
+		end
+		if monster and self:WindyTimedOut(monster) then
+			self:Log("Windy's timer ran out; letting it fly away")
 			self.Completed[monster] = true
 			break
 		end
@@ -11549,7 +11589,7 @@ end
 -- Drops entries for objects that left the game from the strong-keyed maps (see Completed in App).
 function App:PruneObjectMaps()
 	for _, key in ipairs({ "Completed", "SeenTokens", "ViciousThornRetry", "CountedTokens", "TouchedPrecise",
-		"TokenIconCache", "WalkMassChanges", "WindyRetry" }) do
+		"TokenIconCache", "WalkMassChanges", "WindyRetry", "WindyFirstSeen" }) do
 		local map = self[key]
 		if type(map) == "table" then
 			local gone = {}
