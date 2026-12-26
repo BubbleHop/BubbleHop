@@ -1,23 +1,51 @@
 # BubbleHop
 
-Free Bee Swarm Simulator automation for farming, server hopping, and managing multiple accounts from a web dashboard.
+A free auto farm for Bee Swarm Simulator. It hops servers for sprouts and other events, collects the loot, and shows all your accounts on one web dashboard.
 
-## Main script
+**Version 3 is a complete rewrite.** It is new and still being tested, so expect a few rough edges.
 
-- Choose which targets to farm. Enable Vicious Bee, Windy Bee, Mondo Chick, and sprouts independently. Pick from eight sprout rarities. Sprout loot uses a built-in item priority order and groups nearby drops.
-- Fight King Beetle, Tunnel Bear, and Coconut Crab with optional Baby Love preparation. Finish active loot collection before hopping. Main prioritizes fresh Vicious Bee, Windy Bee, and Mondo Chick reports over routine chores, while still giving those chores a turn during a long run.
-- Manage planters by nectar priority and field degradation. Refresh Balloon Blessing automatically if enabled.
-- Walk mode routes across the map on Atlas pathfinding, taking the Red, Blue and Yellow Cannons, portals, Slingshot and glider shortcuts whenever they are faster. It walks around mobs to reach loot.
-- Sprouts are farmed and looted Atlas style. Windy Bee, Coconut Crab and planter harvests follow Atlas methods too.
-- Tune walking speed, rare loot movement, and performance. Settings save automatically and support presets and text import and export.
+## Start
+
+Use this on every account:
+
+```lua
+getgenv().RoomKey = ""
+getgenv().Webhook = ""
+getgenv().Mode = "Main"
+loadstring(game:HttpGet("https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/v3/bubblehop.lua"))()
+```
+
+- **RoomKey:** leave it empty for one account. To link accounts or use the dashboard, make a key on your first Main: Settings > Room & dashboard > Reset my key. It is copied for you. Put it in this line on every account.
+- **Webhook:** your Discord webhook, if you want reports. It can stay empty.
+- **Mode:** `"Main"` farms. `"Searcher"` looks for sprouts and events on a spare account and tells your Mains.
+
+Your room key opens your dashboard and controls your accounts. Do not share it or your webhook.
+
+## Main
+
+- **Sprouts:** choose from eight kinds and 17 fields. The best drops are collected first, with others picked up on the way.
+- **Events:** Windy Bee, Mondo Chick and fireflies.
+- **Bosses:** King Beetle, Tunnel Bear and Coconut Crab.
+- **Planters:** planted and harvested by the nectar you want most.
+- **Extras:** honey conversion, dispensers, Wind Shrine and more, each with its own switch.
+- **Vicious Bee:** fights one that appears while you are in the server. It no longer hops for them, because the game changed: a Vicious Bee that was there before you joined cannot be hurt.
+- **Movement:** walks routes across the map, using cannons and other shortcuts. There is no walk speed or tween option.
+- **Settings:** saved automatically, with presets, saved configs, import and export.
 
 ## Searcher
 
-- A lightweight script for spare accounts that scans servers and shares sightings with your main account using its room key. Session reports reset after an hour of inactivity, and changing rooms starts fresh reporting. It also reports sleeping Vicious Bees from their Waiting Thorn, sprout pollen, player counts and night, skips servers other searchers just checked, and holds its slot in a full server until the main arrives.
-- Discord alerts show what was found, levels when available, and a server join link. The alert labels a Vicious Bee as gifted when applicable.
+Searchers are optional. They go from server to server and report what they find to every Main with the same room key.
 
-## Dashboard and reports
+## Dashboard
 
-- See linked accounts, farming totals, and loot in one place. Start, stop, hop, update or push a config to accounts from the dashboard.
-- See when an account last made progress. Optional Discord alerts distinguish a stalled account from one that stopped checking in. A main waiting for searcher reports can stay idle without triggering a stall alert.
-- Get hourly Discord reports with cumulative session totals, or send one manually.
+Open [the dashboard](https://rooms.bubblevichop.party/dashboard) with your room key.
+
+- See your accounts, sprouts, loot and a live feed, with history from the last 24 hours to all time.
+- Control your accounts and copy settings from one Main to the others.
+- Get a Discord alert when an account goes offline or gets stuck.
+
+## Credits
+
+Window and walking map from Atlas by chris12089, used with permission.
+
+Help and updates: [Discord](https://discord.gg/ybCcve5h26)
